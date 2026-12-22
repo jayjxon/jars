@@ -23,15 +23,24 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tars_persona import INTERJECT_PROMPT  # noqa: E402
 
-TRIGGERS = ("tars", "hey tars", "robot", "what do you think")
+TRIGGERS = ("tars", "robot")
 COOLDOWN_S = 120
+MIN_DECISION_GAP_S = 300   # paid gate calls are debounced to one per 5 min
+FILLERS = {"yeah", "yep", "mm hmm", "mm-hmm", "hmm", "okay", "ok", "right",
+           "sure", "uh huh", "uh-huh"}
+
+
+def _mentions(line: str) -> bool:
+    import re
+    low = line.lower()
+    return any(re.search(rf"\b{re.escape(t)}\b", low) for t in TRIGGERS)
 
 
 def rule_decide(line: str, last_interject: float, now: float) -> tuple[bool, str]:
     low = line.lower().strip()
     if now - last_interject < COOLDOWN_S:
         return False, "cooldown"
-    if any(t in low for t in TRIGGERS):
+    if _mentions(line):
         return True, "addressed"
     if low.endswith("?"):
         return True, "question"
@@ -41,9 +50,14 @@ def rule_decide(line: str, last_interject: float, now: float) -> tuple[bool, str
 
 
 def gemini_decide(line: str, recent: list[str], last_interject: float,
-                  now: float) -> tuple[bool, str]:
+                  last_decision: float, now: float) -> tuple[bool, str]:
+    low = line.lower().strip()
     if now - last_interject < COOLDOWN_S:
         return False, "cooldown"
+    if now - last_decision < MIN_DECISION_GAP_S:
+        return False, "debounced"
+    if low in FILLERS and not _mentions(line):
+        return False, "filler"
     from gemini_live import text_chat
 
     transcript = "\n".join(recent[-10:] + [line])
@@ -67,16 +81,18 @@ def main():
 
     recent: list[str] = []
     last = -1e9
+    last_decision = -1e9
     for i, line in enumerate(lines):
         line = line.strip()
         if not line:
             continue
         now = i * args.line_seconds
-        decide = rule_decide if args.mock else gemini_decide
         if args.mock:
-            yes, why = decide(line, last, now)
+            yes, why = rule_decide(line, last, now)
         else:
-            yes, why = decide(line, recent, last, now)
+            yes, why = gemini_decide(line, recent, last, last_decision, now)
+            if why == "gemini":
+                last_decision = now
         if yes:
             last = now
         flag = "INTERJECT" if yes else "listen   "

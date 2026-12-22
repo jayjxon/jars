@@ -48,7 +48,8 @@ Protocol: newline-terminated ASCII, see the header of
 | GND | GND |
 | - | V+ ← 6 V servo rail |
 
-Servo channels: 0 = lift L, 1 = lift R, 2 = swing L, 3 = swing R.
+Servo channels: 0 = lift L, 1 = lift R, 2 = swing L, 3 = swing R,
+4 = hip-roll L, 5 = hip-roll R (option A).
 
 ## Power tree
 
@@ -80,8 +81,18 @@ Rules that matter:
 - Software echo cancellation (WebRTC AEC / speexdsp) before the Gemini
   stream, or TARS will hear itself and try to join its own conversation.
 
-## Servo calibration
+## Power-saving hooks
 
+- **Amp shutdown:** wire the MAX98357A `SD` pin to a Pi GPIO and drive it low
+  when TARS is silent.
+- **Wi-Fi power save:** `iw dev wlan0 set power_save on` when idle.
+- **Face display:** blank or dim the screen between interactions
+  (`vcgencmd display_power 0` for HDMI).
+- **Pi 5 has no phone-like sleep.** For real standby, power-gate the Pi behind
+  a MOSFET and let the ESP32 hold the wake word (~9 h -> ~100 h).
+- The firmware already releases the swing servos after 5 s of stillness.
+
+## Servo calibration
 1. Power only the PCA9685, servos disconnected from the legs.
 2. Run `POSE 0 0` and trim `SWING_NEUTRAL` until both legs are vertical.
 3. Run `LIFT 0` and trim `LIFT_NEUTRAL` until both feet are level.

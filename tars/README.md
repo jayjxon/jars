@@ -11,7 +11,9 @@ around an ESP32-S3 gait controller and a Gemini brain with ambient listening.
 tars/
 ├── sim/
 │   ├── tars.xml          MuJoCo model (torso + 2 legs, swing + hidden lift DoF)
-│   └── tars_sim.py       scripted gait baseline, RL env, plotting
+│   ├── tars_sim.py       scripted gait baseline, RL env, capability battery, playback
+│   ├── train_policy.py   ARS training -> policy JSON + C header for the firmware
+│   └── policies/         trained policies
 ├── brain/
 │   ├── tars_persona.py   prompt + humor setting
 │   ├── tars_tools.py     tool registry: walk/stop/pose/lift/face/status
@@ -39,6 +41,10 @@ nix develop
 python tars/sim/tars_sim.py --duration 8 --plot /tmp/gait.png
 python tars/sim/tars_sim.py --rl-check
 
+# train a walking policy (ARS) and replay it
+python tars/sim/train_policy.py --iterations 60
+python tars/sim/tars_sim.py --policy tars/sim/policies/forward_ars.json
+
 # tools, no AI needed
 python tars/brain/tars_tools.py walk forward --duration 1
 python tars/brain/tars_tools.py face "HELLO, CREW." --mood humorous
@@ -62,6 +68,7 @@ python tars/brain/ambient_gate.py --transcript /dev/stdin --mock
 | `set_pose` | leg swing angles in degrees |
 | `set_lift` | swing-leg clearance in mm |
 | `set_face` | text + mood on the screen |
+| `flourish` | idle gestures: shimmy, wave, tap, salute, lean, stretch |
 | `get_status` | battery/tilt/walking state |
 
 The same registry is converted to Gemini `functionDeclarations` (for the
@@ -96,10 +103,21 @@ Read `docs/PLAN.md` for phases, `docs/BOM.md` for the shopping list, and
 
 ## Known limits
 
+- **Forward/backward only.** No yaw or strafe degree of freedom exists in the
+  mechanism, so TARS cannot turn or walk sideways. Target-seeking is available
+  in the simulator (`--target`) where position is known, not on the real robot.
+- **Learned gait is fast but unstable.** ARS (`train_policy.py`) reaches
+  ~0.36 m/s - 15x the scripted gait - but falls within 1-2 s; with a fall
+  penalty it still prefers distance over survival. A stable learned gait
+  needs more reward engineering or the extra DoF from a hip-roll joint.
+- **Slow scripted gait.** The collision-free biped layout walks ~2 cm/s with
+  the hand-tuned controller (it survives indefinitely but inches along).
+  A learned gait is the path to real speed.
 - **No self-righting.** The 2-hinge + 2-lift mechanism cannot get up once it
-  lies flat; tested in sim with push-up, reaction-swing, pumping and
-  reach-down strategies. With the hinge range widened to ±166° it can flip
-  itself over, but simple controllers overshoot to upside-down. The movie
+  lies flat; tested in sim with push-up, reaction-swing, pumping, reach-down
+  and PD strategies. With the hinge range widened to ±166° it has full
+  rotation authority (the pump strategy even lands at -19° pitch, nearly
+  upright) but no scripted controller gets the torso off the floor. The movie
   TARS has four independently articulating segments; ours doesn't. Practical
-  answer: pick it up (what every published replica does), or design a v2 with
-  wider/continuous-rotation joints and train an RL get-up policy.
+  answer: pick it up (what every published replica does), or train an RL
+  get-up policy against a v2 with wider joints.

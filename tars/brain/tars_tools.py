@@ -25,6 +25,44 @@ import time
 from dataclasses import dataclass, field
 
 
+# ------------------------------------------------------------------ limits
+# Mechanical envelope (v2 wide joint). Geometry mirrors tars/sim/tars.xml.
+SWING_LIMIT_DEG = 166.0
+LIFT_LIMIT_MM = 25.0
+LEG_HINGE_Y = 0.07       # legs sit outboard on the axle
+LEG_HALF_Y = 0.025
+TORSO_HALF_Y = 0.03
+
+FLOURISHES = ("shimmy", "wave", "tap", "salute", "lean", "stretch", "off")
+
+
+def layout_collisions() -> list[str]:
+    """Static check: the panels must live in disjoint y planes.
+
+    With this layout no swing/lift combination can make a leg intersect the
+    torso or the other leg - the guarantee is geometric, not a lookup table.
+    """
+    problems = []
+    if LEG_HINGE_Y - LEG_HALF_Y <= TORSO_HALF_Y + 0.002:
+        problems.append("leg inner face overlaps the torso plane")
+    if 2 * (LEG_HINGE_Y - LEG_HALF_Y) <= 0.002:
+        problems.append("legs share the same plane")
+    return problems
+
+
+def validate_motion(swing_left_deg: float, swing_right_deg: float,
+                    lift_mm: float | None = None) -> list[str]:
+    errors = []
+    for name, value in (("swing_left_deg", swing_left_deg),
+                        ("swing_right_deg", swing_right_deg)):
+        if not -SWING_LIMIT_DEG <= value <= SWING_LIMIT_DEG:
+            errors.append(f"{name}={value} outside +/-{SWING_LIMIT_DEG} deg")
+    if lift_mm is not None and not -LIFT_LIMIT_MM <= lift_mm <= LIFT_LIMIT_MM:
+        errors.append(f"lift_mm={lift_mm} outside +/-{LIFT_LIMIT_MM} mm")
+    errors.extend(layout_collisions())
+    return errors
+
+
 # ------------------------------------------------------------------ registry
 TOOLS = [
     {
@@ -48,23 +86,26 @@ TOOLS = [
     },
     {
         "name": "set_pose",
-        "description": "Set the two leg swing angles directly, in degrees (-45 to 45).",
+        "description": "Set the two leg swing angles directly, in degrees. Limited to the mechanical envelope.",
         "parameters": {
             "type": "object",
             "properties": {
-                "swing_left_deg": {"type": "number", "minimum": -45, "maximum": 45},
-                "swing_right_deg": {"type": "number", "minimum": -45, "maximum": 45},
+                "swing_left_deg": {"type": "number", "minimum": -SWING_LIMIT_DEG,
+                                   "maximum": SWING_LIMIT_DEG},
+                "swing_right_deg": {"type": "number", "minimum": -SWING_LIMIT_DEG,
+                                    "maximum": SWING_LIMIT_DEG},
             },
             "required": ["swing_left_deg", "swing_right_deg"],
         },
     },
     {
         "name": "set_lift",
-        "description": "Set the swing-leg lift height in millimetres (0 to 25).",
+        "description": "Set the swing-leg lift height in millimetres (negative extends the leg downward).",
         "parameters": {
             "type": "object",
             "properties": {
-                "lift_mm": {"type": "number", "minimum": 0, "maximum": 25},
+                "lift_mm": {"type": "number", "minimum": -LIFT_LIMIT_MM,
+                            "maximum": LIFT_LIMIT_MM},
             },
             "required": ["lift_mm"],
         },
@@ -80,6 +121,19 @@ TOOLS = [
                          "description": "Controls the eye-slot animation."},
             },
             "required": ["text"],
+        },
+    },
+    {
+        "name": "flourish",
+        "description": "Play a short expressive gesture with the leg panels: a shimmy, a wave, a foot tap, a salute, a lean, a stretch - or off to stop. Use it to add life while idle or to punctuate a reply.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "gesture": {"type": "string",
+                            "enum": ["shimmy", "wave", "tap", "salute", "lean", "stretch", "off"],
+                            "description": "Which flourish to play."},
+            },
+            "required": ["gesture"],
         },
     },
     {
@@ -111,8 +165,9 @@ class RobotLink:
     def send(self, line: str) -> dict:
         self.last_command = line
         self.log.append(line)
-        self.walking = line.startswith("WALK")
-        if line == "STOP":
+        if line.startswith("WALK"):
+            self.walking = True
+        elif line == "STOP":
             self.walking = False
         if self.ser:
             self.ser.write((line + "\n").encode())
@@ -121,9 +176,11 @@ class RobotLink:
         return {"ok": True, "sent": line}
 
     def walk(self, direction: str = "forward", duration_s: float | None = None) -> dict:
-        out = self.send("WALK")
-        if duration_s:
-            time.sleep(duration_s)          # mock pacing; real pacing belongs on the MCU
+        cmd = "WALK B" if direction == "backward" else "WALK F"
+        out = self.send(cmd)
+        # Timed walks block this thread; never call from an event loop.
+        if duration_s and self.ser:
+            time.sleep(duration_s)
             out["stopped"] = self.send("STOP")
         return out
 
@@ -131,10 +188,22 @@ class RobotLink:
         return self.send("STOP")
 
     def pose(self, left: float, right: float) -> dict:
+        errors = validate_motion(left, right)
+        if errors:
+            return {"ok": False, "error": "; ".join(errors)}
         return self.send(f"POSE {left:.1f} {right:.1f}")
 
     def lift(self, mm: float) -> dict:
+        errors = validate_motion(0.0, 0.0, mm)
+        if errors:
+            return {"ok": False, "error": "; ".join(errors)}
         return self.send(f"LIFT {mm:.1f}")
+
+    def flourish(self, name: str) -> dict:
+        if name not in FLOURISHES:
+            return {"ok": False, "error": f"unknown flourish {name}; "
+                                         f"pick one of {', '.join(FLOURISHES)}"}
+        return self.send(f"FLOURISH {name}")
 
     def status(self) -> dict:
         # The MCU protocol has no telemetry yet; these are placeholders.
@@ -180,6 +249,8 @@ def dispatch(name: str, args: dict, robot: RobotLink, display: Display) -> dict:
         return robot.lift(float(args["lift_mm"]))
     if name == "set_face":
         return display.show(args["text"], args.get("mood", "neutral"))
+    if name == "flourish":
+        return robot.flourish(args["gesture"])
     if name == "get_status":
         return robot.status()
     return {"ok": False, "error": f"unknown tool {name}"}
@@ -218,7 +289,8 @@ def mcp_tools() -> list:
 # ------------------------------------------------------------------ cli
 def main():
     ap = argparse.ArgumentParser(description="Try TARS tools without an AI")
-    ap.add_argument("command", choices=["walk", "stop", "pose", "lift", "face", "status"])
+    ap.add_argument("command",
+                    choices=["walk", "stop", "pose", "lift", "face", "flourish", "status"])
     ap.add_argument("values", nargs="*")
     ap.add_argument("--duration", type=float)
     ap.add_argument("--mood", default="neutral")
@@ -236,6 +308,8 @@ def main():
         out = robot.lift(float(args.values[0]))
     elif args.command == "face":
         out = display.show(" ".join(args.values), args.mood)
+    elif args.command == "flourish":
+        out = robot.flourish(args.values[0] if args.values else "shimmy")
     else:
         out = robot.status()
     print(json.dumps(out))

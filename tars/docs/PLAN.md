@@ -45,9 +45,21 @@ Exit check: a single leg lifts, swings and holds under its own weight.
 - [ ] Both legs mounted, IMU feedback
 - [ ] Port the scripted gait from Python to the `.ino`
 - [ ] Fall-safe: STOP on tilt > 30 degrees
-- [ ] Optional: train an RL policy in sim, export ONNX, run on MCU
+- [x] Train an ARS policy in sim (`train_policy.py`), export `policy.h` to the firmware
+  - Result: ~0.36 m/s (15x the scripted gait) but it falls within 1-2 s.
+    Stable learned walking needs option A (hip roll) or a better reward.
 
 Exit check: 10 consecutive steps on carpet without falling.
+
+### Phase 2b - Option A: hip roll (v2, +$25-30, +150 g, +2-4 W)
+- [ ] Second hinge per leg (abduction, axis x) + 2 servos on PCA9685 ch 4/5
+- [ ] Extend the sim model with the roll joints and retrain the policy
+- [ ] Re-tune the walking gait with the wider stance
+
+Why: the 4-DoF mechanism is underactuated for balance - the learned policy can
+lunge but not stay up. Abduction adds the lateral DoF that side-stepping,
+stance control and self-righting all need. Weight and power numbers are in
+`BOM.md`; it is the enabling upgrade, not a luxury.
 
 ### Phase 3 - Brain (2-3 weeks, ~$150)
 - [ ] Pi 5 + mic + amp + speaker
@@ -97,8 +109,14 @@ quiet otherwise.
 ## Design decisions (and why)
 
 - **MCU owns the gait.** Linux jitter + Wi-Fi + LLM spikes = falls.
-- **Cloud AI first.** A Pi 5 + Gemini beats a local 1.5B model on quality;
-  the AI HAT+ 2 stays optional.
+- **Duty-cycle the brain.** A Pi 5 has no phone-like sleep and idles at
+  ~2.7 W; power-gate it behind a MOSFET and keep the wake word on the ESP32
+  for ~100 h standby instead of ~9 h. Detach idle servos (done in firmware).
+- **Cloud AI first.** Gemini beats a local 1.5B model on quality; the
+  AI HAT+ 2 stays optional.
+- **Pi Zero 2 W is enough for the cloud-first brain.** It streams Gemini,
+  runs wake word/VAD and drives the display at ~0.5-1.5 W; a Pi 5 is only
+  needed for local ASR/gate models or a heavy UI. The HAT is not needed at all.
 - **Print structural parts in PETG, feet in TPU.** PLA joints creep and snap.
 - **Search links in the BOM, not ASINs.** Product IDs rot; searches survive.
 - **Mock modes everywhere.** You can develop the whole stack with no API key.

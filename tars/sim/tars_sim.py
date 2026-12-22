@@ -30,15 +30,44 @@ CTRL_HZ = 200          # control rate
 JOINT_NAMES = ("lift_l", "lift_r", "swing_l", "swing_r")
 
 
+_MODEL_CACHE: dict = {}
+
+
+def _load_model(xml: Path, wide: bool) -> mujoco.MjModel:
+    """Compile each (xml, wide) combination once; sweeps reuse it."""
+    key = (str(xml), wide)
+    if key not in _MODEL_CACHE:
+        model = mujoco.MjModel.from_xml_path(str(xml))
+        if wide:  # v2 joint: let the legs rotate like the movie segments
+            for n in ("swing_l", "swing_r"):
+                model.jnt_range[model.joint(n).id] = [-2.9, 2.9]
+            for i in range(model.nu):
+                if i >= 2:
+                    model.actuator_ctrlrange[i] = [-2.9, 2.9]
+        _MODEL_CACHE[key] = model
+    return _MODEL_CACHE[key]
+
+
 class TarsSim:
     """Thin wrapper around a MuJoCo model of mini TARS."""
 
-    def __init__(self, xml: Path = XML):
-        self.model = mujoco.MjModel.from_xml_path(str(xml))
+    def __init__(self, xml: Path = XML, wide: bool = False):
+        self.model = _load_model(xml, wide)
         self.data = mujoco.MjData(self.model)
+        self.wide = wide
         self.torso_id = self.model.body("torso").id
-        self.n_sub = max(1, round((1.0 / CTRL_HZ) / self.model.opt.timestep))
+        self.n_sub = max(1, int(round((1.0 / CTRL_HZ) / self.model.opt.timestep)))
         self.dt_ctrl = self.n_sub * self.model.opt.timestep
+        if abs(self.dt_ctrl - 1.0 / CTRL_HZ) > 1e-9:
+            raise ValueError(
+                f"timestep {self.model.opt.timestep} does not divide the "
+                f"{CTRL_HZ} Hz control period evenly")
+
+        # joint addresses, resolved once
+        self._qpos = {n: self.model.jnt_qposadr[self.model.joint(n).id]
+                      for n in JOINT_NAMES}
+        self._dof = {n: self.model.jnt_dofadr[self.model.joint(n).id]
+                     for n in JOINT_NAMES}
 
         # map actuators to their joint dof (for an energy proxy)
         self.act_dof = []
@@ -60,8 +89,7 @@ class TarsSim:
     def step(self, ctrl=None):
         if ctrl is not None:
             self.set_ctrl(*ctrl)
-        for _ in range(self.n_sub):
-            mujoco.mj_step(self.model, self.data)
+        mujoco.mj_step(self.model, self.data, nstep=self.n_sub)
 
     # ---------------------------------------------------------------- state
     def pose(self):
@@ -72,26 +100,24 @@ class TarsSim:
         return pos, pitch
 
     def joint(self, name: str) -> float:
-        jid = self.model.joint(name).id
-        return float(self.data.qpos[self.model.jnt_qposadr[jid]])
+        return float(self.data.qpos[self._qpos[name]])
 
     def joint_vel(self, name: str) -> float:
-        jid = self.model.joint(name).id
-        return float(self.data.qvel[self.model.jnt_dofadr[jid]])
+        return float(self.data.qvel[self._dof[name]])
 
-    def obs(self) -> np.ndarray:
-        pos, pitch = self.pose()
+    def obs(self, pose=None) -> np.ndarray:
+        pos, pitch = pose or self.pose()
         joints = [self.joint(n) for n in JOINT_NAMES]
         vels = [self.joint_vel(n) for n in JOINT_NAMES]
-        vel = self.data.qvel[:3].copy()          # root linear velocity
-        pitch_rate = float(self.data.qvel[4])     # root angular velocity about y
+        vel = self.data.qvel[:3]                 # root linear velocity
+        pitch_rate = float(self.data.qvel[4])    # root angular velocity about y
         return np.array(
             [pos[2] - 0.228, pitch, pitch_rate, *joints, *vels, *vel],
-            dtype=np.float64,
+            dtype=np.float32,
         )
 
-    def fallen(self) -> bool:
-        pos, pitch = self.pose()
+    def fallen(self, pose=None) -> bool:
+        pos, pitch = pose or self.pose()
         return pos[2] < 0.13 or abs(pitch) > 1.2
 
     def power(self) -> float:
@@ -119,10 +145,10 @@ def scripted_gait(sim: TarsSim, t: float, freq: float, amp: float,
 
 
 def run_scripted(duration: float, freq: float, amp: float, lift: float,
-                 balance: float, seed: int) -> dict:
-    sim = TarsSim()
+                 balance: float, seed: int, wide: bool = False,
+                 target: float | None = None) -> dict:
+    sim = TarsSim(wide=wide)
     sim.reset()
-    np.random.seed(seed)
 
     x0 = sim.pose()[0][0]
     n = int(duration * CTRL_HZ)
@@ -131,7 +157,7 @@ def run_scripted(duration: float, freq: float, amp: float, lift: float,
     xs, zs, ps = [], [], []
 
     for k in range(n):
-        t = k / CTRL_HZ
+        t = k * sim.dt_ctrl
         ctrl = scripted_gait(sim, t, freq, amp, lift, balance)
         sim.step(ctrl)
         energy += sim.power() * sim.dt_ctrl
@@ -142,11 +168,17 @@ def run_scripted(duration: float, freq: float, amp: float, lift: float,
         if fell_at is None and sim.fallen():
             fell_at = t
             break
+        if target is not None and xs[-1] >= target:
+            break
 
+    elapsed = len(xs) * sim.dt_ctrl
+    reached = target is not None and bool(xs) and xs[-1] >= target
     result = {
-        "duration_s": round(n / CTRL_HZ, 2),
+        "duration_s": round(elapsed, 2),
         "distance_m": round(xs[-1] if xs else 0.0, 3),
-        "avg_speed_m_s": round((xs[-1] / max(1e-6, len(xs) / CTRL_HZ)) if xs else 0.0, 3),
+        "avg_speed_m_s": round((xs[-1] / elapsed) if xs and elapsed else 0.0, 3),
+        "target_m": target,
+        "reached": reached,
         "fell_at_s": None if fell_at is None else round(fell_at, 2),
         "survived": fell_at is None,
         "energy_j": round(energy, 2),
@@ -182,18 +214,22 @@ class TarsEnv:
         self.sim.step(ctrl)
         self.n_steps += 1
 
-        pos, pitch = self.sim.pose()
+        pose = self.sim.pose()
+        pos, pitch = pose
         dx = pos[0] - x0
         reward = (
-            300.0 * dx
+            2000.0 * dx
             - 1.0 * abs(pitch)
             - 2.0 * abs(pos[2] - 0.228)
             - 0.001 * self.sim.power()
-            + 0.5
+            + 0.1
         )
-        done = self.sim.fallen() or self.n_steps >= self.max_steps
+        fell = self.sim.fallen(pose)
+        if fell:
+            reward -= 50.0     # falling is not a locomotion strategy
+        done = fell or self.n_steps >= self.max_steps
         info = {"x": float(pos[0]), "z": float(pos[2]), "pitch": float(pitch)}
-        return self.sim.obs(), float(reward), done, info
+        return self.sim.obs(pose), float(reward), done, info
 
 
 def run_rl_check(steps: int = 500, seed: int = 0) -> dict:
@@ -208,6 +244,109 @@ def run_rl_check(steps: int = 500, seed: int = 0) -> dict:
             obs = env.reset()
     return {"steps": steps, "return": round(total, 2), "obs_dim": env.obs_dim,
             "act_dim": env.act_dim, "last_info": info}
+
+
+# ---------------------------------------------------------------- policy
+def run_policy(policy_path: Path, duration: float = 10.0) -> dict:
+    """Replay a policy trained by train_policy.py."""
+    data = json.loads(Path(policy_path).read_text())
+    A = np.array(data["A"])
+    mean = np.array(data["mean"])
+    std = np.array(data["std"])
+
+    env = TarsEnv(max_steps=int(duration * CTRL_HZ))
+    obs = env.reset()
+    x0 = env.sim.pose()[0][0]
+    xs, zs, ps = [], [], []
+    for _ in range(int(duration * CTRL_HZ)):
+        action = np.clip(A @ ((obs - mean) / (std + 1e-8)), -1.0, 1.0)
+        obs, _, done, _ = env.step(action)
+        pos, pitch = env.sim.pose()
+        xs.append(pos[0] - x0)
+        zs.append(pos[2])
+        ps.append(pitch)
+        if done:
+            break
+
+    elapsed = len(xs) / CTRL_HZ
+    return {
+        "duration_s": round(elapsed, 2),
+        "distance_m": round(xs[-1], 3) if xs else 0.0,
+        "avg_speed_m_s": round(xs[-1] / elapsed, 3) if xs and elapsed else 0.0,
+        "survived": not env.sim.fallen(),
+        "trace": {"x": xs, "z": zs, "pitch": ps},
+    }
+
+
+# ---------------------------------------------------------------- capabilities
+def _norm(p: float) -> float:
+    return math.atan2(math.sin(p), math.cos(p))
+
+
+def _knock_over(sim: TarsSim):
+    sim.reset()
+    a = math.radians(90) / 2
+    sim.data.qpos[:3] = [0, 0, 0.09]
+    sim.data.qpos[3:7] = [math.cos(a), 0, math.sin(a), 0]  # lying on its back
+    sim.data.qvel[:] = 0
+    mujoco.mj_forward(sim.model, sim.data)
+
+
+def run_capabilities(wide: bool = True) -> dict:
+    """What the mechanism can actually do - with or without the wide joint."""
+    out: dict = {"wide": wide}
+    lim = 2.7 if wide else 0.8
+
+    # 1. how far can a leg reach?
+    sim = TarsSim(wide=wide)
+    sim.reset()
+    sim.set_ctrl(0, 0, lim, lim)
+    for _ in range(300):
+        sim.step()
+    out["reach_deg"] = round(math.degrees(sim.joint("swing_l")), 1)
+
+    # 2. get-up attempts from lying on its back
+    strategies = {
+        "push_up": lambda s, k: (
+            -0.025, -0.025,
+            max(-lim, min(lim, -_norm(s.pose()[1]))),
+            max(-lim, min(lim, -_norm(s.pose()[1])))),
+        "reaction_swing": lambda s, k: (-0.02, -0.02, lim, lim),
+        "pump": lambda s, k: (-0.02, -0.02,
+                              lim * math.sin(k / 200 * 2 * math.pi * 1.5),
+                              lim * math.sin(k / 200 * 2 * math.pi * 1.5)),
+        "catch_upright": lambda s, k: _catch(s, k, lim),
+    }
+    for name, fn in strategies.items():
+        sim = TarsSim(wide=wide)
+        _knock_over(sim)
+        for k in range(1200):
+            sim.step(fn(sim, k))
+        pos, pitch = sim.pose()
+        out[f"getup_{name}"] = {
+            "z": round(float(pos[2]), 3),
+            "pitch_deg": round(math.degrees(_norm(pitch)), 1),
+            "up": bool(abs(_norm(pitch)) < 0.5 and pos[2] > 0.15),
+        }
+
+    # 3. can it flip itself over by oscillating both legs?
+    sim = TarsSim(wide=wide)
+    sim.reset()
+    for k in range(2000):
+        s = lim * math.sin(k / 200 * 2 * math.pi * 1.5)
+        sim.step((-0.02, -0.02, s, s))
+    pos, pitch = sim.pose()
+    out["reaction_flip"] = {"z": round(float(pos[2]), 3),
+                            "pitch_deg": round(math.degrees(_norm(pitch)), 1)}
+    return out
+
+
+def _catch(sim: TarsSim, k: int, lim: float) -> tuple:
+    pos, pitch = sim.pose()
+    p = _norm(pitch)
+    if abs(p) < 0.35 and pos[2] > 0.14:      # nearly up: hold with a PD
+        return (0.0, 0.0, -0.8 * p, -0.8 * p)
+    return (-0.025, -0.025, max(-lim, min(lim, -p)), max(-lim, min(lim, -p)))
 
 
 # ---------------------------------------------------------------- plotting
@@ -234,11 +373,19 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--duration", type=float, default=8.0)
-    ap.add_argument("--freq", type=float, default=1.2, help="gait frequency (Hz)")
-    ap.add_argument("--amp", type=float, default=0.40, help="leg swing amplitude (rad)")
-    ap.add_argument("--lift", type=float, default=0.01, help="swing leg lift (m)")
-    ap.add_argument("--balance", type=float, default=0.3, help="pitch feedback gain")
+    ap.add_argument("--freq", type=float, default=0.9, help="gait frequency (Hz)")
+    ap.add_argument("--amp", type=float, default=0.25, help="leg swing amplitude (rad)")
+    ap.add_argument("--lift", type=float, default=0.02, help="swing leg lift (m)")
+    ap.add_argument("--balance", type=float, default=0.9, help="pitch feedback gain")
+    ap.add_argument("--wide", action="store_true",
+                    help="widen the leg hinges to +/-166 deg (v2 joint)")
+    ap.add_argument("--capabilities", action="store_true",
+                    help="run the wide-joint capability battery")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--target", type=float, default=None,
+                    help="walk this far forward, then stop (closed loop in sim)")
+    ap.add_argument("--policy", type=Path, default=None,
+                    help="play a trained policy JSON (see train_policy.py)")
     ap.add_argument("--json", action="store_true", help="machine-readable metrics")
     ap.add_argument("--plot", type=Path, help="save x/z/pitch plot to this file")
     ap.add_argument("--rl-check", action="store_true", help="run the RL env with random actions")
@@ -246,15 +393,24 @@ def main():
 
     if args.rl_check:
         out = run_rl_check(seed=args.seed)
+    elif args.capabilities:
+        out = run_capabilities(wide=args.wide)
+    elif args.policy:
+        out = run_policy(args.policy, args.duration)
     else:
         out = run_scripted(args.duration, args.freq, args.amp, args.lift,
-                           args.balance, args.seed)
+                           args.balance, args.seed, wide=args.wide,
+                           target=args.target)
+
+    if "trace" in out:
         if args.plot:
             plot_trace(out.pop("trace"), args.plot)
-        elif args.json:
-            out.pop("trace")
         else:
             out.pop("trace")
+        if args.plot and "trace" in out:
+            plot_trace(out.pop("trace"), args.plot)
+        else:
+            out.pop("trace", None)
 
     if args.json:
         print(json.dumps(out, indent=2))

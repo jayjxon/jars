@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -32,8 +33,11 @@ def handle(msg: dict) -> dict | None:
     params = msg.get("params", {}) or {}
 
     if method == "initialize":
+        requested = params.get("protocolVersion", "")
+        version = requested if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(requested)) \
+            else PROTOCOL_VERSION
         return ok(mid, {
-            "protocolVersion": params.get("protocolVersion", PROTOCOL_VERSION),
+            "protocolVersion": version,
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "tars", "version": "0.1.0"},
         })
@@ -44,8 +48,14 @@ def handle(msg: dict) -> dict | None:
     if method == "tools/list":
         return ok(mid, {"tools": mcp_tools()})
     if method == "tools/call":
-        result = dispatch(params.get("name", ""), params.get("arguments", {}),
-                          robot, display)
+        try:
+            result = dispatch(params.get("name", ""), params.get("arguments", {}),
+                              robot, display)
+        except Exception as exc:  # never take the server down on a bad call
+            return ok(mid, {
+                "content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}],
+                "isError": True,
+            })
         return ok(mid, {
             "content": [{"type": "text", "text": json.dumps(result)}],
             "isError": not result.get("ok", True),
@@ -66,6 +76,10 @@ def main():
         try:
             msg = json.loads(line)
         except json.JSONDecodeError:
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0", "id": None,
+                "error": {"code": -32700, "message": "parse error"}}) + "\n")
+            sys.stdout.flush()
             continue
         response = handle(msg)
         if response is not None:

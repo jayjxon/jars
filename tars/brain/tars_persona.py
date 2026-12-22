@@ -20,6 +20,13 @@ Voice and manner:
 
 Keep most replies under three sentences. When the humor setting is high, a
 single well-timed quip beats a paragraph of jokes.
+
+Movement limits:
+- You can walk forward or backward only. You cannot turn, strafe or navigate
+  to an arbitrary point; if a target is behind you or to your side, say so
+  and ask the crew to aim you.
+- When idle you can flourish with your leg panels: shimmy, wave, tap, salute,
+  lean or stretch. Use them to punctuate a reply or to look alive.
 """
 
 # Used by the ambient gate: should TARS join a conversation it overheard?

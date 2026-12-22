@@ -51,6 +51,25 @@ MOCK_LINES = [
     "Humor setting is at 75%. You've been warned.",
 ]
 
+# Lazily built singletons: one TLS connection, one tool declaration set.
+_HTTP = None
+_GEMINI_TOOLS = None
+
+
+def _http():
+    global _HTTP
+    if _HTTP is None:
+        import requests
+        _HTTP = requests.Session()
+    return _HTTP
+
+
+def _tools():
+    global _GEMINI_TOOLS
+    if _GEMINI_TOOLS is None:
+        _GEMINI_TOOLS = gemini_tools()
+    return _GEMINI_TOOLS
+
 
 # ------------------------------------------------------------------ wav helpers
 def read_wav(path: Path) -> tuple[int, bytes]:
@@ -69,7 +88,11 @@ def write_wav(path: Path, rate: int, pcm: bytes):
 
 
 def beep(rate: int = 24000, seconds: float = 0.6) -> bytes:
-    """A small TARS-ish chirp for mock mode."""
+    """A small TARS-ish chirp for mock mode.
+
+    Kept dependency-free on purpose: this is mock-only output, and the brain
+    shell shouldn't pull numpy in just to synthesize 14k samples.
+    """
     out = bytearray()
     n = int(rate * seconds)
     for i in range(n):
@@ -87,15 +110,13 @@ def text_chat(prompt: str, model: str = MODEL, history: list | None = None,
     if not API_KEY:
         raise SystemExit("set GEMINI_API_KEY (or use --mock)")
 
-    import requests
-
     if robot is None or display is None:
         r, d = make_robot()
         robot = robot or r
         display = display or d
 
     contents = []
-    for role, text in (history or []):
+    for role, text in (history or [])[-10:]:   # cap context growth
         contents.append({"role": role, "parts": [{"text": text}]})
     contents.append({"role": "user", "parts": [{"text": prompt}]})
 
@@ -104,11 +125,11 @@ def text_chat(prompt: str, model: str = MODEL, history: list | None = None,
         body = {
             "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
             "contents": contents,
-            "tools": gemini_tools(),
+            "tools": _tools(),
             "generationConfig": {"temperature": 0.9, "maxOutputTokens": 200},
         }
-        r = requests.post(REST_URL.format(model=model), params={"key": API_KEY},
-                          json=body, timeout=60)
+        r = _http().post(REST_URL.format(model=model), params={"key": API_KEY},
+                         json=body, timeout=60)
         r.raise_for_status()
         parts = r.json()["candidates"][0]["content"]["parts"]
         text = "".join(p.get("text", "") for p in parts).strip()
@@ -128,7 +149,8 @@ def text_chat(prompt: str, model: str = MODEL, history: list | None = None,
 
 # ------------------------------------------------------------------ live mode
 async def live_stream(in_wav: Path, out_wav: Path, model: str = LIVE_MODEL,
-                      max_idle: float = 20.0, robot=None, display=None) -> dict:
+                      max_idle: float = 8.0, max_session: float = 90.0,
+                      robot=None, display=None) -> dict:
     if not API_KEY:
         raise SystemExit("set GEMINI_API_KEY (or use --mock)")
 
@@ -154,15 +176,17 @@ async def live_stream(in_wav: Path, out_wav: Path, model: str = LIVE_MODEL,
                 "model": f"models/{model}",
                 "generationConfig": {"responseModalities": ["AUDIO"]},
                 "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-                "tools": gemini_tools(),
+                "tools": _tools(),
             }
         }))
         setup = json.loads(await asyncio.wait_for(ws.recv(), 15))
         if "error" in setup:
             raise SystemExit(f"setup failed: {setup['error']}")
 
-        # stream 20 ms chunks
-        chunk = 640 * 2
+        # stream 20 ms chunks, paced against a monotonic deadline
+        chunk = int(16000 * 0.02) * 2   # samples * 2 bytes = 640 B
+        loop = asyncio.get_running_loop()
+        next_t = loop.time()
         for i in range(0, len(pcm), chunk):
             await ws.send(json.dumps({
                 "realtimeInput": {
@@ -172,9 +196,15 @@ async def live_stream(in_wav: Path, out_wav: Path, model: str = LIVE_MODEL,
                     }
                 }
             }))
-            await asyncio.sleep(0.02)  # realtime pacing
+            next_t += 0.02
+            delay = next_t - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
 
+        started = asyncio.get_running_loop().time()
         while True:
+            if loop.time() - started > max_session:   # hard cap on paid minutes
+                break
             try:
                 raw = await asyncio.wait_for(ws.recv(), max_idle)
             except asyncio.TimeoutError:
@@ -187,7 +217,10 @@ async def live_stream(in_wav: Path, out_wav: Path, model: str = LIVE_MODEL,
             if tool_call:
                 responses = []
                 for call in tool_call.get("functionCalls", []):
-                    result = dispatch(call["name"], call.get("args", {}), robot, display)
+                    # blocking tool work must not stall the websocket loop
+                    result = await asyncio.to_thread(dispatch, call["name"],
+                                                    call.get("args", {}),
+                                                    robot, display)
                     responses.append({"id": call.get("id"), "name": call["name"],
                                       "response": {"result": result}})
                 await ws.send(json.dumps({"toolResponse": {"functionResponses": responses}}))
@@ -233,6 +266,10 @@ def mock_reply(prompt: str, robot=None, display=None) -> str:
         dispatch("walk", {"direction": "forward", "duration_s": 0.2}, robot, display)
         display.show("ON MY WAY.", "neutral")
         return "Walking. Try to keep up."
+    if any(w in lower for w in ("wave", "shimmy", "dance", "flourish", "gesture")):
+        gesture = "wave" if "wave" in lower else "shimmy"
+        dispatch("flourish", {"gesture": gesture}, robot, display)
+        return "How's this?"
     if "stop" in lower:
         dispatch("stop", {}, robot, display)
         return "Stopped."

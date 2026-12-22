@@ -11,11 +11,12 @@
  *   ESP32-S3  GPIO43/44 <- UART0 to the SBC
  *
  * Serial protocol (115200 baud, newline terminated)
- *   WALK                 start the alternating-step gait
- *   STOP                 freeze in the neutral pose
- *   POSE <sl> <sr>       swing angles in degrees, -45..45
- *   LIFT <mm>            swing-leg lift, 0..25
+ *   WALK F / WALK B      start the gait forward / backward
+ *   STOP                 stop and return to the neutral pose
+ *   POSE <sl> <sr>       swing angles in degrees, +/-166, takes over from gait
+ *   LIFT <mm>            swing-leg lift in mm, +/-25, takes over from gait
  *   FREQ <hz>            gait frequency, 0.3..2.0
+ *   FLOURISH <name>      idle gesture: shimmy|wave|tap|salute|lean|stretch|off
  *
  * Libraries: Adafruit PWM Servo Driver Library
  */
@@ -38,26 +39,66 @@ constexpr int SWING_MIN = 180, SWING_NEUTRAL = 310, SWING_MAX = 440;
 
 constexpr float CTRL_HZ = 50.0;
 constexpr float DT = 1.0 / CTRL_HZ;
+constexpr unsigned long PERIOD_MS = (unsigned long)(DT * 1000);
+
+// Mechanical envelope - must match tars/brain/tars_tools.py
+constexpr float SWING_LIMIT_DEG = 166.0;
+constexpr float LIFT_LIMIT_MM = 25.0;
 
 bool walking = false;
+bool reverseDir = false;
 float freq = 1.1;
 float ampDeg = 17.0;
 float liftMm = 20.0;
 float phase = 0.0;
 
-// Smooth servo targets so we never command a step change.
+// Idle gestures: short expressive flourishes with the leg panels.
+struct GestureSpec {
+  const char *name;
+  float swingAmpL, swingAmpR;  // degrees
+  float swingHz;
+  float liftAmpL, liftAmpR;    // mm
+  float liftHz;
+  float seconds;              // <= 0 loops until replaced
+};
+
+const GestureSpec GESTURES[] = {
+  {"shimmy",   6,  -6, 3.0,  0,  0, 0.0, 1.8},
+  {"wave",    16,   0, 1.2,  0,  0, 0.0, 2.4},
+  {"tap",      0,   0, 0.0,  6,  6, 2.0, 2.0},
+  {"salute",   0,   0, 0.0, 18,  0, 0.5, 1.8},
+  {"lean",     5,   5, 0.3,  0,  0, 0.0, 2.2},
+  {"stretch",  0,   0, 0.0, 12, 12, 0.5, 1.4},
+};
+constexpr int GESTURE_COUNT = sizeof(GESTURES) / sizeof(GESTURES[0]);
+int gesture = -1;
+float gestT = 0;
+
+// Manual targets, applied when the gait is not running.
+float manSwingL = 0, manSwingR = 0, manLift = 0;
+
+// Smoothed servo targets so we never command a step change.
 float curLiftL = 0, curLiftR = 0, curSwingL = 0, curSwingR = 0;
 
+bool servosReleased = false;
+unsigned long lastMotion = 0;
+unsigned long lastTick = 0;
+String rxLine;
+
 void writeServos() {
-  int liftL = LIFT_NEUTRAL + (int)(curLiftL / 25.0 * (LIFT_MAX - LIFT_NEUTRAL));
-  int liftR = LIFT_NEUTRAL + (int)(curLiftR / 25.0 * (LIFT_MAX - LIFT_NEUTRAL));
-  int swingL = SWING_NEUTRAL + (int)(curSwingL / 45.0 * (SWING_MAX - SWING_NEUTRAL));
-  int swingR = SWING_NEUTRAL + (int)(curSwingR / 45.0 * (SWING_MAX - SWING_NEUTRAL));
+  int liftL = LIFT_NEUTRAL + (int)(curLiftL / LIFT_LIMIT_MM * (LIFT_MAX - LIFT_NEUTRAL));
+  int liftR = LIFT_NEUTRAL + (int)(curLiftR / LIFT_LIMIT_MM * (LIFT_MAX - LIFT_NEUTRAL));
 
   pwm.setPWM(CH_LIFT_L, 0, constrain(liftL, LIFT_MIN, LIFT_MAX));
   pwm.setPWM(CH_LIFT_R, 0, constrain(liftR, LIFT_MIN, LIFT_MAX));
-  pwm.setPWM(CH_SWING_L, 0, constrain(swingL, SWING_MIN, SWING_MAX));
-  pwm.setPWM(CH_SWING_R, 0, constrain(swingR, SWING_MIN, SWING_MAX));
+
+  // Swing servos are released when idle; re-engaged on the next command.
+  if (!servosReleased) {
+    int swingL = SWING_NEUTRAL + (int)(curSwingL / SWING_LIMIT_DEG * (SWING_MAX - SWING_NEUTRAL));
+    int swingR = SWING_NEUTRAL + (int)(curSwingR / SWING_LIMIT_DEG * (SWING_MAX - SWING_NEUTRAL));
+    pwm.setPWM(CH_SWING_L, 0, constrain(swingL, SWING_MIN, SWING_MAX));
+    pwm.setPWM(CH_SWING_R, 0, constrain(swingR, SWING_MIN, SWING_MAX));
+  }
 }
 
 float approach(float current, float target, float maxStep) {
@@ -65,20 +106,59 @@ float approach(float current, float target, float maxStep) {
   return max(target, current - maxStep);
 }
 
-void neutral() {
-  curLiftL = curLiftR = 0;
-  curSwingL = curSwingR = 0;
+void setGesture(const String &name) {
+  if (name == "OFF" || name == "NONE") {
+    gesture = -1;
+    return;
+  }
+  for (int i = 0; i < GESTURE_COUNT; i++) {
+    if (name.equalsIgnoreCase(GESTURES[i].name)) {
+      gesture = i;
+      gestT = 0;
+      return;
+    }
+  }
+}
+
+float clampf(float v, float lo, float hi) {
+  return v < lo ? lo : (v > hi ? hi : v);
+}
+
+float gestureEnvelope(const GestureSpec &g) {
+  if (g.seconds <= 0) return 1.0;
+  constexpr float fade = 0.2;
+  return clampf(min(gestT / fade, (g.seconds - gestT) / fade), 0.0, 1.0);
 }
 
 void gaitTick() {
   if (!walking) {
-    neutral();
+    // Gesture offsets on top of the manual pose.
+    float gsL = 0, gsR = 0, glL = 0, glR = 0;
+    if (gesture >= 0) {
+      const GestureSpec &g = GESTURES[gesture];
+      float e = gestureEnvelope(g);
+      float sw = sin(2.0 * PI * g.swingHz * gestT);
+      float lf = sin(2.0 * PI * g.liftHz * gestT);
+      gsL = g.swingAmpL * e * sw;
+      gsR = g.swingAmpR * e * sw;
+      glL = g.liftAmpL * e * lf;
+      glR = g.liftAmpR * e * lf;
+      gestT += DT;
+      if (g.seconds > 0 && gestT > g.seconds) gesture = -1;
+    }
+
+    // Ramp to the manual pose instead of snapping.
+    curSwingL = approach(curSwingL, manSwingL + gsL, 240.0 * DT);
+    curSwingR = approach(curSwingR, manSwingR + gsR, 240.0 * DT);
+    curLiftL = approach(curLiftL, manLift + glL, 60.0 * DT);
+    curLiftR = approach(curLiftR, manLift + glR, 60.0 * DT);
   } else {
     phase += 2.0 * PI * freq * DT;
     if (phase > 2.0 * PI) phase -= 2.0 * PI;
 
-    float swingL = ampDeg * sin(phase);
-    float swingR = ampDeg * sin(phase + PI);
+    float dir = reverseDir ? -1.0 : 1.0;
+    float swingL = dir * ampDeg * sin(phase);
+    float swingR = dir * ampDeg * sin(phase + PI);
     float liftL = liftMm * max(0.0f, cos(phase));
     float liftR = liftMm * max(0.0f, -cos(phase));
 
@@ -89,44 +169,89 @@ void gaitTick() {
     curLiftR = approach(curLiftR, liftR, 40.0 * DT);
   }
   writeServos();
+
+  // Release the swing servos after 5 s of stillness to save power.
+  bool settled = fabs(curSwingL - manSwingL) < 0.5 &&
+                 fabs(curSwingR - manSwingR) < 0.5 && !walking;
+  if (settled && !servosReleased && millis() - lastMotion > 5000) {
+    pwm.setPWM(CH_SWING_L, 0, 0);
+    pwm.setPWM(CH_SWING_R, 0, 0);
+    servosReleased = true;
+  }
 }
 
 void handleLine(String line) {
   line.trim();
-  if (line == "WALK") {
+  if (line.length() == 0) return;
+
+  lastMotion = millis();
+  servosReleased = false;
+
+  if (line == "WALK" || line == "WALK F") {
     walking = true;
+    reverseDir = false;
     phase = 0;
+    gesture = -1;
+  } else if (line == "WALK B") {
+    walking = true;
+    reverseDir = true;
+    phase = 0;
+    gesture = -1;
   } else if (line == "STOP") {
     walking = false;
-  } else if (line.startsWith("POSE ")) {
-    sscanf(line.c_str(), "POSE %f %f", &curSwingL, &curSwingR);
+    manSwingL = manSwingR = 0;
+    manLift = 0;
+    gesture = -1;
+  } else if (line.startsWith("FLOURISH ")) {
+    walking = false;
+    setGesture(line.substring(9)); else if (line.startsWith("POSE ")) {
+    float sl, sr;
+    if (sscanf(line.c_str(), "POSE %f %f", &sl, &sr) == 2) {
+      walking = false;
+      manSwingL = constrain(sl, -SWING_LIMIT_DEG, SWING_LIMIT_DEG);
+      manSwingR = constrain(sr, -SWING_LIMIT_DEG, SWING_LIMIT_DEG);
+    }
   } else if (line.startsWith("LIFT ")) {
-    liftMm = constrain(line.substring(5).toFloat(), 0.0, 25.0);
+    walking = false;
+    manLift = constrain(line.substring(5).toFloat(), -LIFT_LIMIT_MM, LIFT_LIMIT_MM);
   } else if (line.startsWith("FREQ ")) {
     freq = constrain(line.substring(5).toFloat(), 0.3, 2.0);
   }
 }
 
-unsigned long lastTick = 0;
+void pollSerial() {
+  // Non-blocking: only ever consume bytes that are already there.
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\n') {
+      handleLine(rxLine);
+      rxLine = "";
+    } else if (c != '\r' && rxLine.length() < 64) {
+      rxLine += c;
+    }
+  }
+}
 
 void setup() {
   Serial.begin(115200);
   Wire.begin(8, 9);  // SDA, SCL
+  Wire.setClock(400000);
   pwm.begin();
   pwm.setOscillatorFrequency(27000000);
   pwm.setPWMFreq(50);
-  neutral();
   writeServos();
+  lastMotion = millis();
+  lastTick = millis();
   Serial.println("TARS gait controller ready");
 }
 
 void loop() {
-  while (Serial.available()) {
-    handleLine(Serial.readStringUntil('\n'));
-  }
+  pollSerial();
+
   unsigned long now = millis();
-  if (now - lastTick >= (unsigned long)(DT * 1000)) {
-    lastTick = now;
+  if (now - lastTick > 5 * PERIOD_MS) lastTick = now;  // don't burst after a stall
+  while (now - lastTick >= PERIOD_MS) {
+    lastTick += PERIOD_MS;
     gaitTick();
   }
 }

@@ -30,8 +30,9 @@ Print: [Delphant print-in-place TARS](https://www.printables.com/model/225002-ta
 
 | Part | Qty | Est. | Link | Notes |
 |---|---|---|---|---|
-| Raspberry Pi 5 8GB | 1 | $80 | [search](https://www.amazon.com/s?k=raspberry+pi+5+8gb) | Brain; Pi Zero 2 W is enough for cloud-only |
-| Raspberry Pi AI HAT+ 2 | 0-1 | $120-150 | [search](https://www.amazon.com/s?k=raspberry+pi+ai+hat+2) | Optional, only for local LLM/VLM |
+| Raspberry Pi 5 8GB | 1 | $80 | [search](https://www.amazon.com/s?k=raspberry+pi+5+8gb) | Local-AI brain; heavy for battery use |
+| Raspberry Pi Zero 2 W | 0-1 | $15 | [search](https://www.amazon.com/s?k=raspberry+pi+zero+2+w) | Cloud-first brain: streams Gemini, wake word/VAD, display at ~1 W. Use instead of the Pi 5 |
+| Raspberry Pi AI HAT+ 2 | 0-1 | $120-150 | [search](https://www.amazon.com/s?k=raspberry+pi+ai+hat+2) | Optional - only for local LLM/VLM. Not needed for the cloud/Gemini build |
 | microSD 128GB | 1 | $15 | [search](https://www.amazon.com/s?k=sandisk+128gb+microsd) | Or NVMe via HAT |
 | ESP32-S3 DevKitC | 1 | $10 | [search](https://www.amazon.com/s?k=esp32-s3+devkitc) | Real-time gait + servo bridge |
 
@@ -43,6 +44,9 @@ Print: [Delphant print-in-place TARS](https://www.printables.com/model/225002-ta
 | PCA9685 servo driver | 1 | $7 | [search](https://www.amazon.com/s?k=pca9685+16+channel+servo+driver) | 16 channels is plenty |
 | 608ZZ bearings | 4 | $8 | [search](https://www.amazon.com/s?k=608zz+bearing) | Main axle |
 | M3 screws + heat-set inserts | 1 kit | $15 | [search](https://www.amazon.com/s?k=m3+heat+set+insert+kit) | The single most useful kit |
+| Hip-roll servos (option A) | 2 | $16 | [search](https://www.amazon.com/s?k=mg996r+servo) | v2: side-stepping + balance |
+| Servo U-brackets (option A) | 2 | $6 | [search](https://www.amazon.com/s?k=servo+u+bracket) | Hip mounts |
+| Flanged bearings (option A) | 2 | $5 | [search](https://www.amazon.com/s?k=flanged+bearing+8mm) | Hip shaft support |
 | Aluminum extrusion 2020 | 1 m | $12 | [search](https://www.amazon.com/s?k=2020+aluminum+extrusion) | Spine if you scale past 50 cm |
 
 ### Power
@@ -89,8 +93,25 @@ Print: [Delphant print-in-place TARS](https://www.printables.com/model/225002-ta
 | 0 - display | $5-15 |
 | 1 - powered prop | $60-100 |
 | 2 - walking + Gemini | **$350-500** (incl. LiPo + charger) |
+| 2 with Pi Zero 2 W instead of Pi 5 | -$65 |
+| 2b - option A (hip roll) | +$25-30 |
 | 2 + tools | +$80 |
 | 3 - deluxe (AI HAT, arms, screen, 2-mic array) | +$200-300 |
+
+## Weight budget (40 cm build, ~1.5-1.9 kg)
+
+| Subsystem | Estimate |
+|---|---|
+| Printed structure (PETG) | 450-600 g |
+| 4x walk servos | 220 g |
+| Option A (2 servos + mounts) | +150 g |
+| 3S 5000 mAh LiPo | 400 g |
+| Pi 5 + SD + fan (or Zero 2 W: 10 g) | 70 g |
+| ESP32-S3 + PCA9685 + wiring | 60 g |
+| Voice (amp, speaker, mics) | 50 g |
+| Bearings, axle, screws | 120 g |
+
+A 3S 3000 mAh pack saves ~150 g if the gait needs it.
 
 ## Not on Amazon
 
