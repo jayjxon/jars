@@ -4,7 +4,7 @@
 
 ```
                      ┌──────────────────────────────┐
-   camera / mic ────►│  Raspberry Pi 5 (brain)       │
+   camera / mic ────►│  Raspberry Pi Zero 2 W / Pi 5 │
                      │  • whisper/VAD/gate          │
                      │  • Gemini Live (cloud)       │
                      │  • face OLED                 │
@@ -57,7 +57,7 @@ Servo channels: 0 = lift L, 1 = lift R, 2 = swing L, 3 = swing R,
 3S LiPo (11.1 V, XT60)
   │
   ├─ main switch ── fuse (10 A)
-  │     ├── 5V/5A buck ──► Pi 5 (USB-C, 5 V)
+  │     ├── 5V buck ──► Pi Zero 2 W / Pi 5 (USB-C, 5 V)
   │     ├── 6V/10A UBEC ─► PCA9685 V+ (servos)   + 1000 uF
   │     └── 5V/2A buck ──► ESP32-S3 (VIN)         + 100 uF
   │
@@ -71,7 +71,8 @@ Rules that matter:
 - **Common ground everywhere**, including the Pi, ESP32 and servo rail.
 - **Bulk caps** at each rail: 1000 uF on servos, 100 uF on the MCU.
 - **Fuse the main line.** A shorted LiPo is a fire, not a bug.
-- Pi 5 wants 5 V/5 A; do not power it from the servo UBEC.
+- Pi 5 wants 5 V/5 A (Zero 2 W: 5 V/2 A); do not power either from the servo
+  UBEC.
 
 ## Audio
 

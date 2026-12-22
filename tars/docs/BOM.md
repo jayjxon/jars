@@ -30,9 +30,9 @@ Print: [Delphant print-in-place TARS](https://www.printables.com/model/225002-ta
 
 | Part | Qty | Est. | Link | Notes |
 |---|---|---|---|---|
-| Raspberry Pi 5 8GB | 1 | $80 | [search](https://www.amazon.com/s?k=raspberry+pi+5+8gb) | Local-AI brain; heavy for battery use |
-| Raspberry Pi Zero 2 W | 0-1 | $15 | [search](https://www.amazon.com/s?k=raspberry+pi+zero+2+w) | Cloud-first brain: streams Gemini, wake word/VAD, display at ~1 W. Use instead of the Pi 5 |
-| Raspberry Pi AI HAT+ 2 | 0-1 | $120-150 | [search](https://www.amazon.com/s?k=raspberry+pi+ai+hat+2) | Optional - only for local LLM/VLM. Not needed for the cloud/Gemini build |
+| Raspberry Pi Zero 2 W | 1 | $15 | [search](https://www.amazon.com/s?k=raspberry+pi+zero+2+w) | **Default brain**: streams Gemini, runs wake word/VAD, drives the display at ~1 W |
+| Raspberry Pi 5 8GB | 0-1 | $80 | [search](https://www.amazon.com/s?k=raspberry+pi+5+8gb) | Upgrade: local Whisper/gate models, heavy UI; +$65 and several watts |
+| Raspberry Pi AI HAT+ 2 | 0-1 | $120-150 | [search](https://www.amazon.com/s?k=raspberry+pi+ai+hat+2) | Only with the Pi 5, only for local LLM/VLM. Not needed for the cloud/Gemini build |
 | microSD 128GB | 1 | $15 | [search](https://www.amazon.com/s?k=sandisk+128gb+microsd) | Or NVMe via HAT |
 | ESP32-S3 DevKitC | 1 | $10 | [search](https://www.amazon.com/s?k=esp32-s3+devkitc) | Real-time gait + servo bridge |
 
@@ -92,11 +92,11 @@ Print: [Delphant print-in-place TARS](https://www.printables.com/model/225002-ta
 |---|---|
 | 0 - display | $5-15 |
 | 1 - powered prop | $60-100 |
-| 2 - walking + Gemini | **$350-500** (incl. LiPo + charger) |
-| 2 with Pi Zero 2 W instead of Pi 5 | -$65 |
+| 2 - walking + Gemini (Pi Zero 2 W, the default) | **~$300** (incl. LiPo + charger) |
+| 2 with Pi 5 instead of Zero | +$65 |
 | 2b - option A (hip roll) | +$25-30 |
 | 2 + tools | +$80 |
-| 3 - deluxe (AI HAT, arms, screen, 2-mic array) | +$200-300 |
+| 3 - deluxe (Pi 5 + AI HAT, arms, screen, 2-mic array) | +$200-300 |
 
 ## Weight budget (40 cm build, ~1.5-1.9 kg)
 

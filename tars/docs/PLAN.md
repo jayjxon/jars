@@ -62,7 +62,7 @@ stance control and self-righting all need. Weight and power numbers are in
 `BOM.md`; it is the enabling upgrade, not a luxury.
 
 ### Phase 3 - Brain (2-3 weeks, ~$150)
-- [ ] Pi 5 + mic + amp + speaker
+- [ ] Pi Zero 2 W (default; Pi 5 only for local AI) + mic + amp + speaker
 - [ ] Gemini text mode, then Live mode
 - [ ] Tool layer: `walk`, `stop`, `set_pose`, `set_lift`, `set_face`, `get_status`
 - [ ] MCP server so other clients can drive the robot
@@ -114,9 +114,9 @@ quiet otherwise.
   for ~100 h standby instead of ~9 h. Detach idle servos (done in firmware).
 - **Cloud AI first.** Gemini beats a local 1.5B model on quality; the
   AI HAT+ 2 stays optional.
-- **Pi Zero 2 W is enough for the cloud-first brain.** It streams Gemini,
-  runs wake word/VAD and drives the display at ~0.5-1.5 W; a Pi 5 is only
-  needed for local ASR/gate models or a heavy UI. The HAT is not needed at all.
+- **Pi Zero 2 W is the default brain.** It streams Gemini, runs wake
+  word/VAD and drives the display at ~0.5-1.5 W. A Pi 5 is only needed for
+  local ASR/gate models or a heavy UI. The AI HAT is not needed at all.
 - **Print structural parts in PETG, feet in TPU.** PLA joints creep and snap.
 - **Search links in the BOM, not ASINs.** Product IDs rot; searches survive.
 - **Mock modes everywhere.** You can develop the whole stack with no API key.

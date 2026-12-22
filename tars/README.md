@@ -95,7 +95,8 @@ Claude-Desktop-style form)
 TARS looks simple - four slabs - but the walk needs a hidden translational
 joint so the legs clear the torso as they swing. The gait is time-critical,
 so it lives on an MCU; the AI is latency-tolerant, so it lives on the SBC and
-in the cloud. The expensive Live session is only opened when the wake word or
+in the cloud (the SBC is a Pi Zero 2 W by default; a Pi 5 is only for local
+AI). The expensive Live session is only opened when the wake word or
 the ambient relevance gate decides the conversation actually involves TARS.
 
 Read `docs/PLAN.md` for phases, `docs/BOM.md` for the shopping list, and
