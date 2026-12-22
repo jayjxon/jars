@@ -49,7 +49,7 @@ Protocol: newline-terminated ASCII, see the header of
 | - | V+ ← 6 V servo rail |
 
 Servo channels: 0 = lift L, 1 = lift R, 2 = swing L, 3 = swing R,
-4 = hip-roll L, 5 = hip-roll R (option A).
+4 = hip-roll L, 5 = hip-roll R.
 
 ## Power tree
 
@@ -69,6 +69,8 @@ Rules that matter:
 - **Servo rail and logic rail are separate.** Servo stall current on the 5 V
   logic rail is how you get random resets mid-step.
 - **Common ground everywhere**, including the Pi, ESP32 and servo rail.
+- **Servo rail sizing:** six MG996R can stall ~15 A. Use a 10 A UBEC minimum
+  with the 1000 uF cap, or a 15 A supply, and never share it with logic.
 - **Bulk caps** at each rail: 1000 uF on servos, 100 uF on the MCU.
 - **Fuse the main line.** A shorted LiPo is a fire, not a bug.
 - Pi 5 wants 5 V/5 A (Zero 2 W: 5 V/2 A); do not power either from the servo

@@ -15,6 +15,7 @@
  *   STOP                 stop and return to the neutral pose
  *   POSE <sl> <sr>       swing angles in degrees, +/-166, takes over from gait
  *   LIFT <mm>            swing-leg lift in mm, +/-25, takes over from gait
+ *   ROLL <rl> <rr>       hip roll in degrees: left -8..28.6, right -28.6..8
  *   FREQ <hz>            gait frequency, 0.3..2.0
  *   FLOURISH <name>      idle gesture: shimmy|wave|tap|salute|lean|stretch|off
  *
@@ -23,6 +24,7 @@
 
 #include <Wire.h>
 #include <Adafruit_PWMServoDriver.h>
+#include <math.h>
 
 Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver(0x40);
 
@@ -31,11 +33,14 @@ constexpr uint8_t CH_LIFT_L = 0;
 constexpr uint8_t CH_LIFT_R = 1;
 constexpr uint8_t CH_SWING_L = 2;
 constexpr uint8_t CH_SWING_R = 3;
+constexpr uint8_t CH_ROLL_L = 4;
+constexpr uint8_t CH_ROLL_R = 5;
 
 // Servo calibration: pulse counts for the mechanical limits.
 // Tune with `POSE` until the legs are vertical and the lift is centered.
 constexpr int LIFT_MIN = 220, LIFT_NEUTRAL = 310, LIFT_MAX = 400;
 constexpr int SWING_MIN = 180, SWING_NEUTRAL = 310, SWING_MAX = 440;
+constexpr int ROLL_MIN = 220, ROLL_NEUTRAL = 310, ROLL_MAX = 400;
 
 constexpr float CTRL_HZ = 50.0;
 constexpr float DT = 1.0 / CTRL_HZ;
@@ -44,6 +49,9 @@ constexpr unsigned long PERIOD_MS = (unsigned long)(DT * 1000);
 // Mechanical envelope - must match tars/brain/tars_tools.py
 constexpr float SWING_LIMIT_DEG = 166.0;
 constexpr float LIFT_LIMIT_MM = 25.0;
+// Hip roll is asymmetric: inward is torso-limited, outward is free.
+constexpr float ROLL_LIMIT_IN_DEG = 8.0;
+constexpr float ROLL_LIMIT_OUT_DEG = 28.6;
 
 bool walking = false;
 bool reverseDir = false;
@@ -75,15 +83,99 @@ int gesture = -1;
 float gestT = 0;
 
 // Manual targets, applied when the gait is not running.
-float manSwingL = 0, manSwingR = 0, manLift = 0;
+float manSwingL = 0, manSwingR = 0, manLift = 0, manRollL = 0, manRollR = 0;
 
 // Smoothed servo targets so we never command a step change.
 float curLiftL = 0, curLiftR = 0, curSwingL = 0, curSwingR = 0;
+float curRollL = 0, curRollR = 0;
 
 bool servosReleased = false;
 unsigned long lastMotion = 0;
 unsigned long lastTick = 0;
 String rxLine;
+
+// ---------------------------------------------------------------- IMU
+// MPU6050 on the same I2C bus as the PCA9685 (address 0x68).
+constexpr uint8_t MPU_ADDR = 0x68;
+bool imuOk = false;
+float tiltPitch = 0, tiltRoll = 0;
+unsigned long lastImuUs = 0;
+
+void mpuWrite(uint8_t reg, uint8_t value) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  Wire.write(value);
+  Wire.endTransmission();
+}
+
+bool mpuInit() {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x75);  // WHO_AM_I
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)MPU_ADDR, (uint8_t)1) != 1) return false;
+  uint8_t who = Wire.read();
+  if (who != 0x68 && who != 0x70 && who != 0x98) return false;
+  mpuWrite(0x6B, 0x00);  // wake
+  mpuWrite(0x1B, 0x00);  // gyro +/-250 dps
+  mpuWrite(0x1C, 0x00);  // accel +/-2 g
+  return true;
+}
+
+// Bench-calibrate: tilt the robot forward and check the TILT output.
+constexpr float ACC_PITCH_SIGN = -1.0f;  // standard MPU axes read -pitch
+constexpr float GYRO_PITCH_SIGN = 1.0f;
+constexpr float ACC_ROLL_SIGN = 1.0f;
+constexpr float GYRO_ROLL_SIGN = 1.0f;
+
+int16_t readWord() {
+  uint8_t hi = Wire.read();
+  uint8_t lo = Wire.read();
+  return (int16_t)((hi << 8) | lo);
+}
+
+void imuTick() {
+  if (!imuOk) return;
+  unsigned long now = micros();
+  float dt = (now - lastImuUs) / 1e6f;
+  if (dt < 0.005f) return;  // cap at 200 Hz
+  if (dt > 0.05f) dt = 0.05f;  // first sample / after a stall
+  lastImuUs = now;
+
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x3B);  // ACCEL_XOUT_H, 14 bytes
+  Wire.endTransmission(false);
+  if (Wire.requestFrom((uint8_t)MPU_ADDR, (uint8_t)14) != 14) return;
+
+  int16_t ax = readWord();
+  int16_t ay = readWord();
+  int16_t az = readWord();
+  readWord();                                     // temperature
+  int16_t gx = readWord();
+  int16_t gy = readWord();
+  int16_t gz = readWord();
+
+  float axg = ax / 16384.0f, ayg = ay / 16384.0f, azg = az / 16384.0f;
+  float accPitch = ACC_PITCH_SIGN * atan2(axg, sqrt(ayg * ayg + azg * azg)) * RAD_TO_DEG;
+  float accRoll = ACC_ROLL_SIGN * atan2(ayg, azg) * RAD_TO_DEG;
+  // Axis mapping depends on how the IMU is mounted - swap gx/gy here if needed.
+  float pitchRate = GYRO_PITCH_SIGN * gy / 131.0f;   // deg/s
+  float rollRate = GYRO_ROLL_SIGN * gx / 131.0f;
+
+  tiltPitch = 0.98f * (tiltPitch + pitchRate * dt) + 0.02f * accPitch;
+  tiltRoll = 0.98f * (tiltRoll + rollRate * dt) + 0.02f * accRoll;
+}
+
+void fallCheck() {
+  if (!imuOk || !walking) return;
+  if (fabs(tiltPitch) > 30.0f || fabs(tiltRoll) > 30.0f) {
+    walking = false;
+    gesture = -1;
+    manSwingL = manSwingR = 0;
+    manLift = 0;
+    manRollL = manRollR = 0;
+    Serial.println("FALL STOP");
+  }
+}
 
 void writeServos() {
   int liftL = LIFT_NEUTRAL + (int)(curLiftL / LIFT_LIMIT_MM * (LIFT_MAX - LIFT_NEUTRAL));
@@ -91,6 +183,11 @@ void writeServos() {
 
   pwm.setPWM(CH_LIFT_L, 0, constrain(liftL, LIFT_MIN, LIFT_MAX));
   pwm.setPWM(CH_LIFT_R, 0, constrain(liftR, LIFT_MIN, LIFT_MAX));
+
+  int rollL = ROLL_NEUTRAL + (int)(curRollL / ROLL_LIMIT_OUT_DEG * (ROLL_MAX - ROLL_NEUTRAL));
+  int rollR = ROLL_NEUTRAL + (int)(curRollR / ROLL_LIMIT_OUT_DEG * (ROLL_MAX - ROLL_NEUTRAL));
+  pwm.setPWM(CH_ROLL_L, 0, constrain(rollL, ROLL_MIN, ROLL_MAX));
+  pwm.setPWM(CH_ROLL_R, 0, constrain(rollR, ROLL_MIN, ROLL_MAX));
 
   // Swing servos are released when idle; re-engaged on the next command.
   if (!servosReleased) {
@@ -107,7 +204,7 @@ float approach(float current, float target, float maxStep) {
 }
 
 void setGesture(const String &name) {
-  if (name == "OFF" || name == "NONE") {
+  if (name.equalsIgnoreCase("OFF") || name.equalsIgnoreCase("NONE")) {
     gesture = -1;
     return;
   }
@@ -152,6 +249,8 @@ void gaitTick() {
     curSwingR = approach(curSwingR, manSwingR + gsR, 240.0 * DT);
     curLiftL = approach(curLiftL, manLift + glL, 60.0 * DT);
     curLiftR = approach(curLiftR, manLift + glR, 60.0 * DT);
+    curRollL = approach(curRollL, manRollL, 60.0 * DT);
+    curRollR = approach(curRollR, manRollR, 60.0 * DT);
   } else {
     phase += 2.0 * PI * freq * DT;
     if (phase > 2.0 * PI) phase -= 2.0 * PI;
@@ -167,6 +266,8 @@ void gaitTick() {
     curSwingR = approach(curSwingR, swingR, 240.0 * DT);
     curLiftL = approach(curLiftL, liftL, 40.0 * DT);
     curLiftR = approach(curLiftR, liftR, 40.0 * DT);
+    curRollL = approach(curRollL, 0.0, 60.0 * DT);
+    curRollR = approach(curRollR, 0.0, 60.0 * DT);
   }
   writeServos();
 
@@ -201,10 +302,19 @@ void handleLine(String line) {
     walking = false;
     manSwingL = manSwingR = 0;
     manLift = 0;
+    manRollL = manRollR = 0;
     gesture = -1;
+  } else if (line.startsWith("ROLL ")) {
+    float rl, rr;
+    if (sscanf(line.c_str(), "ROLL %f %f", &rl, &rr) == 2) {
+      walking = false;
+      manRollL = constrain(rl, -ROLL_LIMIT_IN_DEG, ROLL_LIMIT_OUT_DEG);
+      manRollR = constrain(rr, -ROLL_LIMIT_OUT_DEG, ROLL_LIMIT_IN_DEG);
+    }
   } else if (line.startsWith("FLOURISH ")) {
     walking = false;
-    setGesture(line.substring(9)); else if (line.startsWith("POSE ")) {
+    setGesture(line.substring(9));
+  } else if (line.startsWith("POSE ")) {
     float sl, sr;
     if (sscanf(line.c_str(), "POSE %f %f", &sl, &sr) == 2) {
       walking = false;
@@ -216,6 +326,11 @@ void handleLine(String line) {
     manLift = constrain(line.substring(5).toFloat(), -LIFT_LIMIT_MM, LIFT_LIMIT_MM);
   } else if (line.startsWith("FREQ ")) {
     freq = constrain(line.substring(5).toFloat(), 0.3, 2.0);
+  } else if (line == "TILT") {
+    Serial.print("TILT ");
+    Serial.print(tiltPitch, 1);
+    Serial.print(" ");
+    Serial.println(tiltRoll, 1);
   }
 }
 
@@ -239,14 +354,19 @@ void setup() {
   pwm.begin();
   pwm.setOscillatorFrequency(27000000);
   pwm.setPWMFreq(50);
+  imuOk = mpuInit();
   writeServos();
   lastMotion = millis();
   lastTick = millis();
-  Serial.println("TARS gait controller ready");
+  lastImuUs = micros();
+  Serial.println(imuOk ? "TARS gait controller ready (IMU ok)"
+                       : "TARS gait controller ready (no IMU)");
 }
 
 void loop() {
   pollSerial();
+  imuTick();
+  fallCheck();
 
   unsigned long now = millis();
   if (now - lastTick > 5 * PERIOD_MS) lastTick = now;  // don't burst after a stall

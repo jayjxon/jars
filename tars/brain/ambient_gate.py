@@ -61,7 +61,8 @@ def gemini_decide(line: str, recent: list[str], last_interject: float,
     from gemini_live import text_chat
 
     transcript = "\n".join(recent[-10:] + [line])
-    answer = text_chat(INTERJECT_PROMPT.format(transcript=transcript)).upper()
+    answer = text_chat(INTERJECT_PROMPT.format(transcript=transcript),
+                       tools=False).upper()
     if answer.startswith("YES"):
         return True, "gemini"
     return False, "gemini"

@@ -21,37 +21,47 @@ from __future__ import annotations
 
 import argparse
 import json
-import time
+import math
+import sys
+import threading
 from dataclasses import dataclass, field
 
 
 # ------------------------------------------------------------------ limits
-# Mechanical envelope (v2 wide joint). Geometry mirrors tars/sim/tars.xml.
+# Mechanical envelope (v2 with hip roll). Geometry mirrors tars/sim/tars.xml.
 SWING_LIMIT_DEG = 166.0
 LIFT_LIMIT_MM = 25.0
 LEG_HINGE_Y = 0.07       # legs sit outboard on the axle
 LEG_HALF_Y = 0.025
 TORSO_HALF_Y = 0.03
+TORSO_HALF_Z = 0.10
+# Hip roll is asymmetric: rolling a leg inward swings it under the torso.
+ROLL_LIMIT_IN_DEG = 8.0      # torso-limited
+ROLL_LIMIT_OUT_DEG = 28.6    # servo-limited
 
 FLOURISHES = ("shimmy", "wave", "tap", "salute", "lean", "stretch", "off")
 
 
 def layout_collisions() -> list[str]:
-    """Static check: the panels must live in disjoint y planes.
-
-    With this layout no swing/lift combination can make a leg intersect the
-    torso or the other leg - the guarantee is geometric, not a lookup table.
-    """
+    """Static checks: panels must live in disjoint y planes, and the inward
+    hip-roll limit must actually clear the torso."""
     problems = []
     if LEG_HINGE_Y - LEG_HALF_Y <= TORSO_HALF_Y + 0.002:
         problems.append("leg inner face overlaps the torso plane")
     if 2 * (LEG_HINGE_Y - LEG_HALF_Y) <= 0.002:
         problems.append("legs share the same plane")
+    max_in = math.degrees(math.asin(
+        (LEG_HINGE_Y - TORSO_HALF_Y - LEG_HALF_Y) / TORSO_HALF_Z))
+    if ROLL_LIMIT_IN_DEG > max_in:
+        problems.append(f"inward roll limit {ROLL_LIMIT_IN_DEG} deg exceeds "
+                        f"torso clearance {max_in:.1f} deg")
     return problems
 
 
 def validate_motion(swing_left_deg: float, swing_right_deg: float,
-                    lift_mm: float | None = None) -> list[str]:
+                    lift_mm: float | None = None,
+                    roll_left_deg: float = 0.0,
+                    roll_right_deg: float = 0.0) -> list[str]:
     errors = []
     for name, value in (("swing_left_deg", swing_left_deg),
                         ("swing_right_deg", swing_right_deg)):
@@ -59,6 +69,12 @@ def validate_motion(swing_left_deg: float, swing_right_deg: float,
             errors.append(f"{name}={value} outside +/-{SWING_LIMIT_DEG} deg")
     if lift_mm is not None and not -LIFT_LIMIT_MM <= lift_mm <= LIFT_LIMIT_MM:
         errors.append(f"lift_mm={lift_mm} outside +/-{LIFT_LIMIT_MM} mm")
+    if not -ROLL_LIMIT_IN_DEG <= roll_left_deg <= ROLL_LIMIT_OUT_DEG:
+        errors.append(f"roll_left_deg={roll_left_deg} outside "
+                      f"-{ROLL_LIMIT_IN_DEG}..{ROLL_LIMIT_OUT_DEG} deg")
+    if not -ROLL_LIMIT_OUT_DEG <= roll_right_deg <= ROLL_LIMIT_IN_DEG:
+        errors.append(f"roll_right_deg={roll_right_deg} outside "
+                      f"-{ROLL_LIMIT_OUT_DEG}..{ROLL_LIMIT_IN_DEG} deg")
     errors.extend(layout_collisions())
     return errors
 
@@ -86,7 +102,7 @@ TOOLS = [
     },
     {
         "name": "set_pose",
-        "description": "Set the two leg swing angles directly, in degrees. Limited to the mechanical envelope.",
+        "description": "Set the leg swing angles in degrees, and optionally the hip-roll angles (which tilt the legs sideways for stance and balance). Limited to the mechanical envelope.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -94,6 +110,12 @@ TOOLS = [
                                    "maximum": SWING_LIMIT_DEG},
                 "swing_right_deg": {"type": "number", "minimum": -SWING_LIMIT_DEG,
                                     "maximum": SWING_LIMIT_DEG},
+                "roll_left_deg": {"type": "number", "minimum": -ROLL_LIMIT_IN_DEG,
+                                  "maximum": ROLL_LIMIT_OUT_DEG,
+                                  "description": "Hip roll of the left leg (optional)."},
+                "roll_right_deg": {"type": "number", "minimum": -ROLL_LIMIT_OUT_DEG,
+                                   "maximum": ROLL_LIMIT_IN_DEG,
+                                   "description": "Hip roll of the right leg (optional)."},
             },
             "required": ["swing_left_deg", "swing_right_deg"],
         },
@@ -156,6 +178,7 @@ class RobotLink:
     last_command: str = ""
     walking: bool = False
     log: list = field(default_factory=list)
+    _lock: object = field(default_factory=threading.Lock, repr=False)
 
     def __post_init__(self):
         if self.port and not self.mock:
@@ -163,25 +186,31 @@ class RobotLink:
             self.ser = serial.Serial(self.port, self.baud, timeout=1)
 
     def send(self, line: str) -> dict:
-        self.last_command = line
-        self.log.append(line)
-        if line.startswith("WALK"):
-            self.walking = True
-        elif line == "STOP":
-            self.walking = False
-        if self.ser:
-            self.ser.write((line + "\n").encode())
-        else:
-            print(f"[mcu] {line}")
+        with self._lock:
+            self.last_command = line
+            self.log.append(line)
+            if line.startswith("WALK"):
+                self.walking = True
+            elif line == "STOP":
+                self.walking = False
+            if self.ser:
+                self.ser.write((line + "\n").encode())
+            else:
+                print(f"[mcu] {line}", file=sys.stderr)
         return {"ok": True, "sent": line}
 
     def walk(self, direction: str = "forward", duration_s: float | None = None) -> dict:
         cmd = "WALK B" if direction == "backward" else "WALK F"
         out = self.send(cmd)
-        # Timed walks block this thread; never call from an event loop.
-        if duration_s and self.ser:
-            time.sleep(duration_s)
-            out["stopped"] = self.send("STOP")
+        if duration_s:
+            # Never block the caller: a timer thread sends STOP.
+            if self.ser:
+                timer = threading.Timer(duration_s, self.stop)
+                timer.daemon = True
+                timer.start()
+                out["stop_scheduled_s"] = duration_s
+            else:
+                out["stopped"] = self.stop()   # mock: no real time passes
         return out
 
     def stop(self) -> dict:
@@ -198,6 +227,12 @@ class RobotLink:
         if errors:
             return {"ok": False, "error": "; ".join(errors)}
         return self.send(f"LIFT {mm:.1f}")
+
+    def roll(self, left: float, right: float) -> dict:
+        errors = validate_motion(0.0, 0.0, None, left, right)
+        if errors:
+            return {"ok": False, "error": "; ".join(errors)}
+        return self.send(f"ROLL {left:.1f} {right:.1f}")
 
     def flourish(self, name: str) -> dict:
         if name not in FLOURISHES:
@@ -244,7 +279,12 @@ def dispatch(name: str, args: dict, robot: RobotLink, display: Display) -> dict:
     if name == "stop":
         return robot.stop()
     if name == "set_pose":
-        return robot.pose(float(args["swing_left_deg"]), float(args["swing_right_deg"]))
+        out = robot.pose(float(args["swing_left_deg"]), float(args["swing_right_deg"]))
+        if "roll_left_deg" in args or "roll_right_deg" in args:
+            roll = robot.roll(float(args.get("roll_left_deg", 0.0)),
+                              float(args.get("roll_right_deg", 0.0)))
+            out = {"ok": out["ok"] and roll["ok"], "pose": out, "roll": roll}
+        return out
     if name == "set_lift":
         return robot.lift(float(args["lift_mm"]))
     if name == "set_face":
@@ -290,7 +330,7 @@ def mcp_tools() -> list:
 def main():
     ap = argparse.ArgumentParser(description="Try TARS tools without an AI")
     ap.add_argument("command",
-                    choices=["walk", "stop", "pose", "lift", "face", "flourish", "status"])
+                    choices=["walk", "stop", "pose", "lift", "roll", "face", "flourish", "status"])
     ap.add_argument("values", nargs="*")
     ap.add_argument("--duration", type=float)
     ap.add_argument("--mood", default="neutral")
@@ -306,6 +346,8 @@ def main():
         out = robot.pose(float(args.values[0]), float(args.values[1]))
     elif args.command == "lift":
         out = robot.lift(float(args.values[0]))
+    elif args.command == "roll":
+        out = robot.roll(float(args.values[0]), float(args.values[1]))
     elif args.command == "face":
         out = display.show(" ".join(args.values), args.mood)
     elif args.command == "flourish":

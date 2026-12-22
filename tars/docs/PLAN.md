@@ -51,10 +51,11 @@ Exit check: a single leg lifts, swings and holds under its own weight.
 
 Exit check: 10 consecutive steps on carpet without falling.
 
-### Phase 2b - Option A: hip roll (v2, +$25-30, +150 g, +2-4 W)
-- [ ] Second hinge per leg (abduction, axis x) + 2 servos on PCA9685 ch 4/5
-- [ ] Extend the sim model with the roll joints and retrain the policy
+### Phase 2b - Hip roll (A, adopted)
+- [x] Second hinge per leg (abduction, axis x) + 2 servos on PCA9685 ch 4/5
+- [x] Sim model with roll joints; retrain the policy
 - [ ] Re-tune the walking gait with the wider stance
+- [ ] Assemble and calibrate the hip servos on the bench
 
 Why: the 4-DoF mechanism is underactuated for balance - the learned policy can
 lunge but not stay up. Abduction adds the lateral DoF that side-stepping,

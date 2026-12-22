@@ -32,8 +32,11 @@ def render(trace: dict, out_path: Path, fps: int = 30, src_hz: int = 200):
     sr = np.asarray(trace.get("sr", np.zeros(n)))
     ll = np.asarray(trace.get("ll", np.zeros(n)))
     lr = np.asarray(trace.get("lr", np.zeros(n)))
+    rl = np.asarray(trace.get("rl", np.zeros(n)))
+    rr = np.asarray(trace.get("rr", np.zeros(n)))
 
     step = max(1, int(round(src_hz / fps)))
+    fps = src_hz / step          # what the writer actually gets
     frames = list(range(0, n, step))
 
     fig, ax = plt.subplots(figsize=(9, 3.6))
@@ -76,14 +79,15 @@ def render(trace: dict, out_path: Path, fps: int = 30, src_hz: int = 200):
 
         place(torso, xi, zi, 0.10, 0.20, pi, pivot="center")
 
-        for rect, foot, s, lift in ((leg_l, foot_l, sl[i], ll[i]),
-                                   (leg_r, foot_r, sr[i], lr[i])):
+        for rect, foot, s, lift, roll in ((leg_l, foot_l, sl[i], ll[i], rl[i]),
+                                         (leg_r, foot_r, sr[i], lr[i], rr[i])):
             hx = xi + lift * math.sin(pi)
             hz = zi + lift * math.cos(pi)
             ang = s + pi
-            place(rect, hx, hz, 0.06, 0.20, ang)
-            foot_x = hx - 0.20 * math.sin(ang)
-            foot_z = hz - 0.20 * math.cos(ang)
+            length = 0.20 * math.cos(roll)   # side view foreshortens a rolled leg
+            place(rect, hx, hz, 0.06, length, ang)
+            foot_x = hx - length * math.sin(ang)
+            foot_z = hz - length * math.cos(ang)
             place(foot, foot_x, foot_z, 0.09, 0.012, ang, pivot="center")
 
         label.set_text(f"t={i / src_hz:5.2f}s   x={xi:5.2f}m   "

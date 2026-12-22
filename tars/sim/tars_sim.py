@@ -27,7 +27,8 @@ HERE = Path(__file__).resolve().parent
 XML = HERE / "tars.xml"
 
 CTRL_HZ = 200          # control rate
-JOINT_NAMES = ("lift_l", "lift_r", "swing_l", "swing_r")
+NOMINAL_Z = 0.212      # settled standing torso height (foot contact), metres
+JOINT_NAMES = ("lift_l", "lift_r", "swing_l", "swing_r", "roll_l", "roll_r")
 
 
 _MODEL_CACHE: dict = {}
@@ -41,9 +42,8 @@ def _load_model(xml: Path, wide: bool) -> mujoco.MjModel:
         if wide:  # v2 joint: let the legs rotate like the movie segments
             for n in ("swing_l", "swing_r"):
                 model.jnt_range[model.joint(n).id] = [-2.9, 2.9]
-            for i in range(model.nu):
-                if i >= 2:
-                    model.actuator_ctrlrange[i] = [-2.9, 2.9]
+            for i in (2, 3):   # swing only; hip roll keeps its torso-limited range
+                model.actuator_ctrlrange[i] = [-2.9, 2.9]
         _MODEL_CACHE[key] = model
     return _MODEL_CACHE[key]
 
@@ -83,8 +83,9 @@ class TarsSim:
             mujoco.mj_step(self.model, self.data)
         return self.obs()
 
-    def set_ctrl(self, lift_l: float, lift_r: float, swing_l: float, swing_r: float):
-        self.data.ctrl[:] = [lift_l, lift_r, swing_l, swing_r]
+    def set_ctrl(self, lift_l: float, lift_r: float, swing_l: float, swing_r: float,
+                 roll_l: float = 0.0, roll_r: float = 0.0):
+        self.data.ctrl[:] = [lift_l, lift_r, swing_l, swing_r, roll_l, roll_r]
 
     def step(self, ctrl=None):
         if ctrl is not None:
@@ -96,8 +97,12 @@ class TarsSim:
         d = self.data
         pos = d.xpos[self.torso_id].copy()
         R = d.xmat[self.torso_id].reshape(3, 3)
-        pitch = math.atan2(R[0, 2], R[2, 2])   # rotation about the y axis
+        pitch = math.atan2(-R[2, 0], math.hypot(R[2, 1], R[2, 2]))  # yaw-invariant
         return pos, pitch
+
+    def yaw(self) -> float:
+        R = self.data.xmat[self.torso_id].reshape(3, 3)
+        return math.atan2(R[1, 0], R[0, 0])
 
     def joint(self, name: str) -> float:
         return float(self.data.qpos[self._qpos[name]])
@@ -112,7 +117,7 @@ class TarsSim:
         vel = self.data.qvel[:3]                 # root linear velocity
         pitch_rate = float(self.data.qvel[4])    # root angular velocity about y
         return np.array(
-            [pos[2] - 0.228, pitch, pitch_rate, *joints, *vels, *vel],
+            [pos[2] - NOMINAL_Z, pitch, pitch_rate, *joints, *vels, *vel],
             dtype=np.float32,
         )
 
@@ -156,6 +161,7 @@ def run_scripted(duration: float, freq: float, amp: float, lift: float,
     fell_at = None
     xs, zs, ps = [], [], []
     sl, sr, ll, lr = [], [], [], []
+    rl, rr = [], []
 
     for k in range(n):
         t = k * sim.dt_ctrl
@@ -170,6 +176,8 @@ def run_scripted(duration: float, freq: float, amp: float, lift: float,
         sr.append(sim.joint("swing_r"))
         ll.append(sim.joint("lift_l"))
         lr.append(sim.joint("lift_r"))
+        rl.append(sim.joint("roll_l"))
+        rr.append(sim.joint("roll_r"))
         if fell_at is None and sim.fallen():
             fell_at = t
             break
@@ -188,7 +196,8 @@ def run_scripted(duration: float, freq: float, amp: float, lift: float,
         "survived": fell_at is None,
         "energy_j": round(energy, 2),
         "trace": {"x": xs, "z": zs, "pitch": ps,
-                  "sl": sl, "sr": sr, "ll": ll, "lr": lr},
+                  "sl": sl, "sr": sr, "ll": ll, "lr": lr,
+                  "rl": rl, "rr": rr},
     }
     return result
 
@@ -197,25 +206,31 @@ def run_scripted(duration: float, freq: float, amp: float, lift: float,
 class TarsEnv:
     """Minimal Gym-style env (no gym dependency) for training a walking policy.
 
-    obs:  [torso_dz, pitch, pitch_rate, 4 joint pos, 4 joint vel, 3 root vel]
-    act:  4 continuous values in [-1, 1] -> lift/swing targets
+    obs:  [torso_dz, pitch, pitch_rate, 6 joint pos, 6 joint vel, 3 root vel,
+           sin/cos gait clock]
+    act:  6 continuous values in [-1, 1] -> lift/swing/roll targets
     """
 
-    def __init__(self, max_steps: int = 2000, seed: int = 0):
+    def __init__(self, max_steps: int = 2000, seed: int = 0, task: str = "walk",
+                 sensor_noise: bool = False):
         self.sim = TarsSim()
         self.max_steps = max_steps
         self.n_steps = 0
-        self.obs_dim = 16          # + sin/cos gait clock
-        self.act_dim = 4
+        self.task = task
+        self.sensor_noise = sensor_noise
+        self.obs_dim = 20          # 18 state + sin/cos gait clock
+        self.act_dim = 6
         self.rng = np.random.default_rng(seed)
+        self.noise_rng = np.random.default_rng(0)
+        self.gyro_bias = 0.0
 
     def reset(self, randomize: bool = False, rng=None):
         """Reset; with randomize, add manufacturing-tolerance noise so the
         policy can't overfit to one exact initial state."""
         self.n_steps = 0
         self.sim.reset()
+        r = rng or self.rng
         if randomize:
-            r = rng or self.rng
             d = self.sim.data
             for name in ("swing_l", "swing_r"):
                 d.qpos[self.sim._qpos[name]] += r.uniform(-0.03, 0.03)
@@ -225,32 +240,57 @@ class TarsEnv:
             d.qpos[2] += r.uniform(-0.003, 0.003)
             d.qvel[:] += r.uniform(-0.01, 0.01, size=d.qvel.shape)
             mujoco.mj_forward(self.sim.model, d)
+        # Fresh noise sequence per episode: IMU bias starts somewhere
+        # non-zero and drifts, plus white noise on every channel.
+        self.noise_rng = np.random.default_rng(int(r.integers(0, 2**31)))
+        self.gyro_bias = self.noise_rng.normal(0, 0.005)
         return self.obs()
 
     def obs(self, pose=None) -> np.ndarray:
-        base = self.sim.obs(pose)
+        base = self.sim.obs(pose).astype(np.float64)
+        if self.sensor_noise:
+            r = self.noise_rng
+            self.gyro_bias += r.normal(0, 2e-5)          # bias random walk
+            base[1] += self.gyro_bias + r.normal(0, 0.01)  # pitch
+            base[2] += r.normal(0, 0.05)                   # pitch rate
+            base[3:9] += r.normal(0, 0.005, 6)             # joint positions
+            base[9:15] += r.normal(0, 0.02, 6)             # joint velocities
+            base[15:18] += r.normal(0, 0.02, 3)            # root velocity
         phase = 2.0 * np.pi * 1.0 * self.n_steps / CTRL_HZ   # 1 Hz clock
-        clock = np.array([np.sin(phase), np.cos(phase)], dtype=np.float32)
-        return np.concatenate([base, clock])
+        clock = np.array([np.sin(phase), np.cos(phase)])
+        return np.concatenate([base, clock]).astype(np.float32)
 
     def step(self, action: np.ndarray):
         a = np.clip(np.asarray(action, dtype=float), -1.0, 1.0)
-        ctrl = (a[0] * 0.02, a[1] * 0.02, a[2] * 0.6, a[3] * 0.6)
+        ctrl = (a[0] * 0.02, a[1] * 0.02, a[2] * 0.6, a[3] * 0.6,
+                a[4] * 0.5, a[5] * 0.5)
 
         x0 = self.sim.pose()[0][0]
+        yaw0 = self.sim.yaw()
         self.sim.step(ctrl)
         self.n_steps += 1
 
         pose = self.sim.pose()
         pos, pitch = pose
-        dx = pos[0] - x0
-        reward = (
-            2000.0 * dx
-            - 1.0 * abs(pitch)
-            - 2.0 * abs(pos[2] - 0.228)
-            - 0.001 * self.sim.power()
-            + 0.1
-        )
+        if self.task == "turn":
+            dyaw = math.atan2(math.sin(self.sim.yaw() - yaw0),
+                              math.cos(self.sim.yaw() - yaw0))
+            reward = (
+                200.0 * dyaw
+                - 1.0 * abs(pitch)
+                - 2.0 * abs(pos[2] - NOMINAL_Z)
+                - 0.001 * self.sim.power()
+                + 0.1
+            )
+        else:
+            dx = pos[0] - x0
+            reward = (
+                2000.0 * dx
+                - 1.0 * abs(pitch)
+                - 2.0 * abs(pos[2] - NOMINAL_Z)
+                - 0.001 * self.sim.power()
+                + 0.1
+            )
         fell = self.sim.fallen(pose)
         if fell:
             reward -= 50.0     # falling is not a locomotion strategy
@@ -264,6 +304,7 @@ def run_rl_check(steps: int = 500, seed: int = 0) -> dict:
     obs = env.reset()
     rng = np.random.default_rng(seed)
     total = 0.0
+    info = {}
     for _ in range(steps):
         obs, r, done, info = env.step(rng.uniform(-1, 1, env.act_dim))
         total += r
@@ -277,19 +318,23 @@ def run_rl_check(steps: int = 500, seed: int = 0) -> dict:
 def run_policy(policy_path: Path, duration: float = 10.0) -> dict:
     """Replay a policy trained by train_policy.py."""
     data = json.loads(Path(policy_path).read_text())
+    task = data.get("task", "walk")
     A = np.array(data["A"])
     mean = np.array(data["mean"])
     std = np.array(data["std"])
 
-    env = TarsEnv(max_steps=int(duration * CTRL_HZ))
-    if A.shape[1] != env.obs_dim:
+    env = TarsEnv(max_steps=int(duration * CTRL_HZ), task=task,
+                  sensor_noise=data.get("sensor_noise", False))
+    if A.shape[1] != env.obs_dim or A.shape[0] != env.act_dim:
         raise SystemExit(
-            f"policy expects {A.shape[1]} observations but the env provides "
-            f"{env.obs_dim}; retrain with train_policy.py")
+            f"policy is {A.shape[0]}x{A.shape[1]} but the env expects "
+            f"{env.act_dim}x{env.obs_dim}; retrain with train_policy.py")
     obs = env.reset()
     x0 = env.sim.pose()[0][0]
+    yaw0 = env.sim.yaw()
     xs, zs, ps = [], [], []
     sl, sr, ll, lr = [], [], [], []
+    rl, rr = [], []
     for _ in range(int(duration * CTRL_HZ)):
         action = np.clip(A @ ((obs - mean) / (std + 1e-8)), -1.0, 1.0)
         obs, _, done, _ = env.step(action)
@@ -301,6 +346,8 @@ def run_policy(policy_path: Path, duration: float = 10.0) -> dict:
         sr.append(env.sim.joint("swing_r"))
         ll.append(env.sim.joint("lift_l"))
         lr.append(env.sim.joint("lift_r"))
+        rl.append(env.sim.joint("roll_l"))
+        rr.append(env.sim.joint("roll_r"))
         if done:
             break
 
@@ -311,7 +358,8 @@ def run_policy(policy_path: Path, duration: float = 10.0) -> dict:
         "avg_speed_m_s": round(xs[-1] / elapsed, 3) if xs and elapsed else 0.0,
         "survived": not env.sim.fallen(),
         "trace": {"x": xs, "z": zs, "pitch": ps,
-                  "sl": sl, "sr": sr, "ll": ll, "lr": lr},
+                  "sl": sl, "sr": sr, "ll": ll, "lr": lr,
+                  "rl": rl, "rr": rr},
     }
 
 
@@ -395,7 +443,7 @@ def plot_trace(trace: dict, path: Path):
     t = np.arange(len(trace["x"])) / CTRL_HZ
     fig, ax = plt.subplots(3, 1, figsize=(8, 7), sharex=True)
     ax[0].plot(t, trace["x"]); ax[0].set_ylabel("forward x (m)")
-    ax[1].plot(t, trace["z"]); ax[1].axhline(0.228, ls="--", c="gray")
+    ax[1].plot(t, trace["z"]); ax[1].axhline(NOMINAL_Z, ls="--", c="gray")
     ax[1].set_ylabel("torso z (m)")
     ax[2].plot(t, trace["pitch"]); ax[2].set_ylabel("pitch (rad)")
     ax[2].set_xlabel("time (s)")

@@ -105,7 +105,7 @@ def beep(rate: int = 24000, seconds: float = 0.6) -> bytes:
 
 # ------------------------------------------------------------------ text mode
 def text_chat(prompt: str, model: str = MODEL, history: list | None = None,
-              robot=None, display=None) -> str:
+              robot=None, display=None, tools: bool = True) -> str:
     """One text turn, with a tool loop: Gemini may call walk/stop/set_face..."""
     if not API_KEY:
         raise SystemExit("set GEMINI_API_KEY (or use --mock)")
@@ -125,13 +125,15 @@ def text_chat(prompt: str, model: str = MODEL, history: list | None = None,
         body = {
             "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
             "contents": contents,
-            "tools": _tools(),
             "generationConfig": {"temperature": 0.9, "maxOutputTokens": 200},
         }
+        if tools:
+            body["tools"] = _tools()
         r = _http().post(REST_URL.format(model=model), params={"key": API_KEY},
                          json=body, timeout=60)
         r.raise_for_status()
-        parts = r.json()["candidates"][0]["content"]["parts"]
+        candidates = r.json().get("candidates") or []
+        parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
         text = "".join(p.get("text", "") for p in parts).strip()
         calls = [p["functionCall"] for p in parts if "functionCall" in p]
         if not calls:

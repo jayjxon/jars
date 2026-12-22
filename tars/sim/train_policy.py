@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -55,22 +56,27 @@ def obs_stats(env, episodes, steps, rng):
 def evaluate(env, A, mean, std, steps, episodes=3):
     """Same perturbation sequence every call, so scores are comparable."""
     rng = np.random.default_rng(1234)
-    distances, survived, speeds = [], [], []
+    turn = getattr(env, "task", "walk") == "turn"
+    metrics, survived, speeds = [], [], []
     for _ in range(episodes):
         obs = env.reset(randomize=True, rng=rng)
         x0 = env.sim.pose()[0][0]
+        yaw0 = env.sim.yaw()
         elapsed = 0
         for k in range(steps):
             obs, _, done, _ = env.step(policy_action(A, mean, std, obs))
             elapsed = k + 1
             if done:
                 break
-        pos, _ = env.sim.pose()
-        dist = pos[0] - x0
-        distances.append(dist)
+        if turn:
+            m = math.degrees(math.atan2(math.sin(env.sim.yaw() - yaw0),
+                                       math.cos(env.sim.yaw() - yaw0)))
+        else:
+            m = env.sim.pose()[0][0] - x0
+        metrics.append(m)
         survived.append(not env.sim.fallen())
-        speeds.append(dist / (elapsed / CTRL_HZ))
-    return float(np.mean(distances)), float(np.mean(survived)), float(np.mean(speeds))
+        speeds.append(m / (elapsed / CTRL_HZ))
+    return float(np.mean(metrics)), float(np.mean(survived)), float(np.mean(speeds))
 
 
 def export_header(path, A, mean, std):
@@ -99,6 +105,10 @@ def main():
     ap.add_argument("--step", type=float, default=0.02, help="learning rate")
     ap.add_argument("--noise", type=float, default=0.03, help="exploration noise")
     ap.add_argument("--seconds", type=float, default=6.0, help="episode length")
+    ap.add_argument("--task", choices=["walk", "turn"], default="walk",
+                    help="reward: forward distance or yaw change")
+    ap.add_argument("--sensor-noise", action="store_true",
+                    help="IMU bias drift + white noise on observations")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, default=HERE / "policies" / "forward_ars.json")
     ap.add_argument("--header", type=Path, default=None,
@@ -107,7 +117,9 @@ def main():
 
     rng = np.random.default_rng(args.seed)
     steps = int(args.seconds * CTRL_HZ)
-    env = TarsEnv(max_steps=steps)
+    env = TarsEnv(max_steps=steps, task=args.task,
+                  sensor_noise=args.sensor_noise)
+    unit = "deg" if args.task == "turn" else "m"
 
     mean, std = obs_stats(env, episodes=4, steps=steps, rng=rng)
     A = np.zeros((env.act_dim, env.obs_dim))
@@ -122,7 +134,7 @@ def main():
 
         scores = np.maximum(r_pos, r_neg)
         order = np.argsort(scores)[-args.top:]
-        top_rewards = np.concatenate([r_pos, r_neg])[order]
+        top_rewards = scores[order]
         scale = top_rewards.std() or 1.0
         grad = sum((r_pos[i] - r_neg[i]) * deltas[i] for i in order)
         A += args.step * grad / (args.top * scale)
@@ -134,14 +146,16 @@ def main():
             if key > best_key:
                 best_key, best_A = key, A.copy()
             print(f"iter {it:3d}  train {mean_score:8.2f}  "
-                  f"eval {dist:6.3f} m  {speed:5.3f} m/s  survived {surv:.0%}",
+                  f"eval {dist:7.2f} {unit}  {speed:6.2f} {unit}/s  survived {surv:.0%}",
                   flush=True)
 
     dist, surv, speed = evaluate(env, best_A, mean, std, steps, episodes=5)
-    print(f"\nbest policy: {dist:.3f} m at {speed:.3f} m/s, survived {surv:.0%}")
+    print(f"\nbest policy: {dist:.2f} {unit} at {speed:.2f} {unit}/s, survived {surv:.0%}")
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps({
+        "task": args.task,
+        "sensor_noise": args.sensor_noise,
         "A": best_A.tolist(), "mean": mean.tolist(), "std": std.tolist(),
         "eval_distance_m": dist, "eval_speed_m_s": speed, "eval_survived": surv,
     }, indent=2))

@@ -45,7 +45,7 @@ python tars/sim/tars_sim.py --rl-check
 
 # train a walking policy (ARS) and replay it
 python tars/sim/train_policy.py --iterations 60
-python tars/sim/tars_sim.py --policy tars/sim/policies/forward_ars.json
+python tars/sim/tars_sim.py --policy tars/sim/policies/forward_ars5_hiproll.json
 
 # tools, no AI needed
 python tars/brain/tars_tools.py walk forward --duration 1
@@ -67,7 +67,7 @@ python tars/brain/ambient_gate.py --transcript /dev/stdin --mock
 |---|---|
 | `walk` | start the gait, optional duration |
 | `stop` | freeze in neutral pose |
-| `set_pose` | leg swing angles in degrees |
+| `set_pose` | leg swing + optional hip-roll angles |
 | `set_lift` | swing-leg clearance in mm |
 | `set_face` | text + mood on the screen |
 | `flourish` | idle gestures: shimmy, wave, tap, salute, lean, stretch |
