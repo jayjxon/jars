@@ -55,6 +55,9 @@ Exit check: a single leg lifts, swings and holds under its own weight.
     found no surviving gait in a single ARS run. Mass, torque and foot
     shape alone are not the bottleneck; ARS is noisy, so treat single runs
     as weak evidence.
+  - Sensor noise (IMU bias drift + white noise): the clean policy falls
+    (-0.12 m) and noise-trained ARS converges to standing still. No
+    robustness margin to trade.
   - Documented state of the art for this morphology is ~0.1 m/s; rolling is
     the proven speed mode.
 
