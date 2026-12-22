@@ -45,9 +45,12 @@ Exit check: a single leg lifts, swings and holds under its own weight.
 - [ ] Both legs mounted, IMU feedback
 - [ ] Port the scripted gait from Python to the `.ino`
 - [ ] Fall-safe: STOP on tilt > 30 degrees
-- [x] Train an ARS policy in sim (`train_policy.py`), export `policy.h` to the firmware
-  - Result: ~0.36 m/s (15x the scripted gait) but it falls within 1-2 s.
-    Stable learned walking needs option A (hip roll) or a better reward.
+- [x] Train an ARS policy in sim (`train_policy.py`)
+  - Optimistic model + hip roll: 7.6 m in 8 s (0.95 m/s), 100% survival
+    under initial-state randomization.
+  - Realistic model (1.64 kg, 1.08 Nm, 50 Hz, slew + latency): 0.79 m at
+    0.10 m/s in the clean environment.
+  - Next: lighter 1.25 kg build, then a quasi-static gait if still slow.
 
 Exit check: 10 consecutive steps on carpet without falling.
 

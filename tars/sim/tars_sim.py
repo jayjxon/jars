@@ -35,9 +35,9 @@ JOINT_NAMES = ("lift_l", "lift_r", "swing_l", "swing_r", "roll_l", "roll_r")
 _MODEL_CACHE: dict = {}
 
 
-def _load_model(xml: Path, wide: bool) -> mujoco.MjModel:
-    """Compile each (xml, wide) combination once; sweeps reuse it."""
-    key = (str(xml), wide)
+def _load_model(xml: Path, wide: bool, mass_kg: float | None = None) -> mujoco.MjModel:
+    """Compile each (xml, wide, mass) combination once; sweeps reuse it."""
+    key = (str(xml), wide, mass_kg)
     if key not in _MODEL_CACHE:
         model = mujoco.MjModel.from_xml_path(str(xml))
         if wide:  # v2 joint: let the legs rotate like the movie segments
@@ -45,6 +45,10 @@ def _load_model(xml: Path, wide: bool) -> mujoco.MjModel:
                 model.jnt_range[model.joint(n).id] = [-2.9, 2.9]
             for i in (2, 3):   # swing only; hip roll keeps its torso-limited range
                 model.actuator_ctrlrange[i] = [-2.9, 2.9]
+        if mass_kg:  # lighter build: scale mass and inertia together
+            scale = mass_kg / model.body_mass[1:].sum()
+            model.body_mass[1:] *= scale
+            model.body_inertia[1:] *= scale
         _MODEL_CACHE[key] = model
     return _MODEL_CACHE[key]
 
@@ -52,8 +56,9 @@ def _load_model(xml: Path, wide: bool) -> mujoco.MjModel:
 class TarsSim:
     """Thin wrapper around a MuJoCo model of mini TARS."""
 
-    def __init__(self, xml: Path = XML, wide: bool = False):
-        self.model = _load_model(xml, wide)
+    def __init__(self, xml: Path = XML, wide: bool = False,
+                 mass_kg: float | None = None):
+        self.model = _load_model(xml, wide, mass_kg)
         self.data = mujoco.MjData(self.model)
         self.wide = wide
         self.torso_id = self.model.body("torso").id
@@ -233,8 +238,9 @@ class TarsEnv:
     """
 
     def __init__(self, max_steps: int = 2000, seed: int = 0, task: str = "walk",
-                 sensor_noise: bool = False, randomize: bool = True):
-        self.sim = TarsSim()
+                 sensor_noise: bool = False, randomize: bool = True,
+                 mass_kg: float | None = None):
+        self.sim = TarsSim(mass_kg=mass_kg)
         self.max_steps = max_steps
         self.n_steps = 0
         self.task = task

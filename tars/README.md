@@ -109,21 +109,16 @@ Read `docs/PLAN.md` for phases, `docs/BOM.md` for the shopping list, and
 - **Forward/backward only.** No yaw or strafe degree of freedom exists in the
   mechanism, so TARS cannot turn or walk sideways. Target-seeking is available
   in the simulator (`--target`) where position is known, not on the real robot.
-- **Learned gait is nominal-only.** ARS (`train_policy.py`) reaches
-  0.3-0.45 m/s in the unperturbed sim, but the policy is chaotic: a 1e-12
-  weight change flips it between walking and falling. With domain
-  randomization (joint/pose/velocity noise on every episode) no linear
-  policy survives - the best is the one that stands still. The 4-DoF
-  mechanism is underactuated for balance; hip roll (option A) is the
-  enabling change.
-- **Slow scripted gait.** The collision-free biped layout walks ~2 cm/s with
-  the hand-tuned controller (it survives indefinitely but inches along).
-  A learned gait is the path to real speed.
-- **No self-righting.** The 2-hinge + 2-lift mechanism cannot get up once it
-  lies flat; tested in sim with push-up, reaction-swing, pumping, reach-down
-  and PD strategies. With the hinge range widened to ±166° it has full
-  rotation authority (the pump strategy even lands at -19° pitch, nearly
-  upright) but no scripted controller gets the torso off the floor. The movie
-  TARS has four independently articulating segments; ours doesn't. Practical
-  answer: pick it up (what every published replica does), or train an RL
-  get-up policy against a v2 with wider joints.
+- **Learned gait degrades with realism.** In the optimistic model ARS reached
+  7.6 m in 8 s (0.95 m/s) with 100% survival under initial-state
+  randomization. In the realistic model (1.64 kg, 1.08 Nm servos, 50 Hz
+  control, slew limits, latency) the best clean-environment policy does
+  0.79 m at 0.10 m/s. A lighter 1.25 kg build is the next experiment.
+- **Scripted gait is a baseline only.** It survives the optimistic model at
+  ~2 cm/s and falls quickly under realistic physics; it exists to compare
+  against the learned policies.
+- **No self-righting.** The 2-hinge + 2-lift + 2-roll mechanism cannot get up
+  once it lies flat; tested in sim with push-up, reaction-swing, pumping,
+  reach-down and PD strategies. The movie TARS has four independently
+  articulating segments; ours doesn't. Practical answer: pick it up (what
+  every published replica does), or train an RL get-up policy.

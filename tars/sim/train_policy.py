@@ -111,6 +111,8 @@ def main():
                     help="IMU bias drift + white noise on observations")
     ap.add_argument("--no-randomize", action="store_true",
                     help="no initial-state jitter (clean feasibility run)")
+    ap.add_argument("--mass", type=float, default=None,
+                    help="override total mass in kg (lighter build)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, default=HERE / "policies" / "forward_ars.json")
     ap.add_argument("--header", type=Path, default=None,
@@ -121,7 +123,8 @@ def main():
     steps = int(args.seconds * CTRL_HZ)
     env = TarsEnv(max_steps=steps, task=args.task,
                   sensor_noise=args.sensor_noise,
-                  randomize=not args.no_randomize)
+                  randomize=not args.no_randomize,
+                  mass_kg=args.mass)
     unit = "deg" if args.task == "turn" else "m"
 
     mean, std = obs_stats(env, episodes=4, steps=steps, rng=rng)
