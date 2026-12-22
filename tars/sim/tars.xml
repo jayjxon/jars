@@ -7,7 +7,7 @@
 
   <default>
     <geom friction="1.0 0.02 0.001" rgba="0.82 0.82 0.76 1" condim="3"/>
-    <joint damping="0.02" armature="0.002"/>
+    <joint damping="0.02" armature="0.002" frictionloss="0.02"/>
   </default>
 
   <worldbody>
@@ -16,45 +16,45 @@
           friction="0.9 0.02 0.001"/>
 
     <body name="torso" pos="0 0 0.228">
-      <joint name="root" type="free" damping="0" armature="0"/>
-      <geom name="torso" type="box" size="0.05 0.03 0.10" mass="0.5"
+      <joint name="root" type="free" damping="0" armature="0" frictionloss="0"/>
+      <geom name="torso" type="box" size="0.05 0.03 0.10" mass="1.0"
             rgba="0.85 0.85 0.80 1"/>
 
       <body name="leg_l" pos="0 0.07 0">
         <joint name="lift_l" type="slide" axis="0 0 1" range="-0.025 0.025" damping="1"/>
         <joint name="roll_l" type="hinge" axis="1 0 0" range="-0.14 0.5"/>
         <joint name="swing_l" type="hinge" axis="0 1 0" range="-1.0 1.0"/>
-        <geom name="leg_l" type="box" size="0.03 0.025 0.10" pos="0 0 -0.10" mass="0.15"/>
+        <geom name="leg_l" type="box" size="0.03 0.025 0.10" pos="0 0 -0.10" mass="0.30"/>
         <geom name="foot_l" type="box" size="0.045 0.025 0.006" pos="0 0 -0.206"
-              mass="0.02" friction="1.2 0.05 0.001" rgba="0.20 0.20 0.22 1"/>
+              mass="0.02" friction="1.2 0.05 0.001" condim="4" rgba="0.20 0.20 0.22 1"/>
       </body>
 
       <body name="leg_r" pos="0 -0.07 0">
         <joint name="lift_r" type="slide" axis="0 0 1" range="-0.025 0.025" damping="1"/>
         <joint name="roll_r" type="hinge" axis="1 0 0" range="-0.5 0.14"/>
         <joint name="swing_r" type="hinge" axis="0 1 0" range="-1.0 1.0"/>
-        <geom name="leg_r" type="box" size="0.03 0.025 0.10" pos="0 0 -0.10" mass="0.15"/>
+        <geom name="leg_r" type="box" size="0.03 0.025 0.10" pos="0 0 -0.10" mass="0.30"/>
         <geom name="foot_r" type="box" size="0.045 0.025 0.006" pos="0 0 -0.206"
-              mass="0.02" friction="1.2 0.05 0.001" rgba="0.20 0.20 0.22 1"/>
+              mass="0.02" friction="1.2 0.05 0.001" condim="4" rgba="0.20 0.20 0.22 1"/>
       </body>
     </body>
   </worldbody>
 
   <actuator>
     <!-- rack-and-pinion style lift, one per leg -->
-    <position name="lift_l" joint="lift_l" kp="400" kv="10"
-              ctrlrange="-0.025 0.025" forcerange="-60 60"/>
-    <position name="lift_r" joint="lift_r" kp="400" kv="10"
-              ctrlrange="-0.025 0.025" forcerange="-60 60"/>
-    <!-- leg swing, metal-gear servo class -->
-    <position name="swing_l" joint="swing_l" kp="12" kv="0.6"
-              ctrlrange="-1.0 1.0" forcerange="-2 2"/>
-    <position name="swing_r" joint="swing_r" kp="12" kv="0.6"
-              ctrlrange="-1.0 1.0" forcerange="-2 2"/>
+    <position name="lift_l" joint="lift_l" kp="2000" kv="20"
+              ctrlrange="-0.025 0.025" forcerange="-80 80"/>
+    <position name="lift_r" joint="lift_r" kp="2000" kv="20"
+              ctrlrange="-0.025 0.025" forcerange="-80 80"/>
+    <!-- leg swing and hip roll: MG996R class, ~1.08 Nm at 6 V -->
+    <position name="swing_l" joint="swing_l" kp="40" kv="2"
+              ctrlrange="-1.0 1.0" forcerange="-1.08 1.08"/>
+    <position name="swing_r" joint="swing_r" kp="40" kv="2"
+              ctrlrange="-1.0 1.0" forcerange="-1.08 1.08"/>
     <!-- hip roll: inward is torso-limited, outward is free -->
-    <position name="roll_l" joint="roll_l" kp="12" kv="0.6"
-              ctrlrange="-0.14 0.5" forcerange="-2 2"/>
-    <position name="roll_r" joint="roll_r" kp="12" kv="0.6"
-              ctrlrange="-0.5 0.14" forcerange="-2 2"/>
+    <position name="roll_l" joint="roll_l" kp="40" kv="2"
+              ctrlrange="-0.14 0.5" forcerange="-1.08 1.08"/>
+    <position name="roll_r" joint="roll_r" kp="40" kv="2"
+              ctrlrange="-0.5 0.14" forcerange="-1.08 1.08"/>
   </actuator>
 </mujoco>

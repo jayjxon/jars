@@ -30,7 +30,7 @@ def policy_action(A, mean, std, obs):
 
 
 def rollout(env, A, mean, std, steps):
-    obs = env.reset(randomize=True)
+    obs = env.reset(randomize=env.randomize)
     total = 0.0
     for _ in range(steps):
         obs, reward, done, _ = env.step(policy_action(A, mean, std, obs))
@@ -59,7 +59,7 @@ def evaluate(env, A, mean, std, steps, episodes=3):
     turn = getattr(env, "task", "walk") == "turn"
     metrics, survived, speeds = [], [], []
     for _ in range(episodes):
-        obs = env.reset(randomize=True, rng=rng)
+        obs = env.reset(randomize=env.randomize, rng=rng)
         x0 = env.sim.pose()[0][0]
         yaw0 = env.sim.yaw()
         elapsed = 0
@@ -109,6 +109,8 @@ def main():
                     help="reward: forward distance or yaw change")
     ap.add_argument("--sensor-noise", action="store_true",
                     help="IMU bias drift + white noise on observations")
+    ap.add_argument("--no-randomize", action="store_true",
+                    help="no initial-state jitter (clean feasibility run)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, default=HERE / "policies" / "forward_ars.json")
     ap.add_argument("--header", type=Path, default=None,
@@ -118,7 +120,8 @@ def main():
     rng = np.random.default_rng(args.seed)
     steps = int(args.seconds * CTRL_HZ)
     env = TarsEnv(max_steps=steps, task=args.task,
-                  sensor_noise=args.sensor_noise)
+                  sensor_noise=args.sensor_noise,
+                  randomize=not args.no_randomize)
     unit = "deg" if args.task == "turn" else "m"
 
     mean, std = obs_stats(env, episodes=4, steps=steps, rng=rng)

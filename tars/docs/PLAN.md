@@ -118,6 +118,12 @@ quiet otherwise.
 - **Pi Zero 2 W is the default brain.** It streams Gemini, runs wake
   word/VAD and drives the display at ~0.5-1.5 W. A Pi 5 is only worth it for
   local ASR/gate models or a heavy UI.
+- **Train on the realistic model.** 1.64 kg total mass (BOM-derived), MG996R
+  torque (1.08 Nm at the hip), 50 Hz control matching the firmware, servo
+  slew limits (240 deg/s swing, 40 mm/s lift) and 20 ms control latency,
+  stiffer rack-and-pinion lift, joint friction and torsional foot contacts.
+  Remaining approximations: box-lumped inertia, friction instead of true
+  backlash, no actuator deadband.
 - **Print structural parts in PETG, feet in TPU.** PLA joints creep and snap.
 - **Search links in the BOM, not ASINs.** Product IDs rot; searches survive.
 - **Mock modes everywhere.** You can develop the whole stack with no API key.

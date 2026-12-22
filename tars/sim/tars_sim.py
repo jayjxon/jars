@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+from collections import deque
 from pathlib import Path
 
 import mujoco
@@ -26,8 +27,8 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 XML = HERE / "tars.xml"
 
-CTRL_HZ = 200          # control rate
-NOMINAL_Z = 0.212      # settled standing torso height (foot contact), metres
+CTRL_HZ = 50           # matches the ESP32 firmware loop
+NOMINAL_Z = 0.212      # fallback standing torso height, metres
 JOINT_NAMES = ("lift_l", "lift_r", "swing_l", "swing_r", "roll_l", "roll_r")
 
 
@@ -75,12 +76,23 @@ class TarsSim:
             jid = self.model.actuator_trnid[i, 0]
             self.act_dof.append(self.model.jnt_dofadr[jid])
 
+        # servo realism: slew limits (match the firmware ramps) + latency
+        self.slew = np.array([0.04, 0.04, 4.19, 4.19, 4.19, 4.19])  # m/s, rad/s
+        self.delay_steps = 1          # 20 ms at 50 Hz
+        self._ctrl_prev = np.zeros(self.model.nu)
+        self._delay: deque = deque()
+        self.standing_z = NOMINAL_Z
+
     # ---------------------------------------------------------------- basics
     def reset(self, settle: int = 300) -> np.ndarray:
         mujoco.mj_resetData(self.model, self.data)
         self.set_ctrl(0.0, 0.0, 0.0, 0.0)
         for _ in range(settle):
             mujoco.mj_step(self.model, self.data)
+        pos, _ = self.pose()
+        self.standing_z = float(pos[2])   # what the legs actually hold it at
+        self._ctrl_prev = np.zeros(self.model.nu)
+        self._delay.clear()
         return self.obs()
 
     def set_ctrl(self, lift_l: float, lift_r: float, swing_l: float, swing_r: float,
@@ -90,6 +102,15 @@ class TarsSim:
     def step(self, ctrl=None):
         if ctrl is not None:
             self.set_ctrl(*ctrl)
+        # hobby servos cannot jump: slew-limit the commanded target
+        lim = self.slew * self.dt_ctrl
+        self._ctrl_prev = np.clip(self.data.ctrl, self._ctrl_prev - lim,
+                                 self._ctrl_prev + lim)
+        # and they respond with a short latency
+        self._delay.append(self._ctrl_prev.copy())
+        while len(self._delay) > self.delay_steps + 1:
+            self._delay.popleft()
+        self.data.ctrl[:] = self._delay[0]
         mujoco.mj_step(self.model, self.data, nstep=self.n_sub)
 
     # ---------------------------------------------------------------- state
@@ -117,7 +138,7 @@ class TarsSim:
         vel = self.data.qvel[:3]                 # root linear velocity
         pitch_rate = float(self.data.qvel[4])    # root angular velocity about y
         return np.array(
-            [pos[2] - NOMINAL_Z, pitch, pitch_rate, *joints, *vels, *vel],
+            [pos[2] - self.standing_z, pitch, pitch_rate, *joints, *vels, *vel],
             dtype=np.float32,
         )
 
@@ -212,12 +233,13 @@ class TarsEnv:
     """
 
     def __init__(self, max_steps: int = 2000, seed: int = 0, task: str = "walk",
-                 sensor_noise: bool = False):
+                 sensor_noise: bool = False, randomize: bool = True):
         self.sim = TarsSim()
         self.max_steps = max_steps
         self.n_steps = 0
         self.task = task
         self.sensor_noise = sensor_noise
+        self.randomize = randomize
         self.obs_dim = 20          # 18 state + sin/cos gait clock
         self.act_dim = 6
         self.rng = np.random.default_rng(seed)
@@ -262,8 +284,10 @@ class TarsEnv:
 
     def step(self, action: np.ndarray):
         a = np.clip(np.asarray(action, dtype=float), -1.0, 1.0)
-        ctrl = (a[0] * 0.02, a[1] * 0.02, a[2] * 0.6, a[3] * 0.6,
-                a[4] * 0.5, a[5] * 0.5)
+        # asymmetric hip-roll range: rolling inward is torso-limited
+        roll_l = a[4] * (0.14 if a[4] < 0 else 0.5)
+        roll_r = a[5] * (0.14 if a[5] > 0 else 0.5)
+        ctrl = (a[0] * 0.02, a[1] * 0.02, a[2] * 0.6, a[3] * 0.6, roll_l, roll_r)
 
         x0 = self.sim.pose()[0][0]
         yaw0 = self.sim.yaw()
@@ -278,7 +302,7 @@ class TarsEnv:
             reward = (
                 200.0 * dyaw
                 - 1.0 * abs(pitch)
-                - 2.0 * abs(pos[2] - NOMINAL_Z)
+                - 2.0 * abs(pos[2] - self.sim.standing_z)
                 - 0.001 * self.sim.power()
                 + 0.1
             )
@@ -287,7 +311,7 @@ class TarsEnv:
             reward = (
                 2000.0 * dx
                 - 1.0 * abs(pitch)
-                - 2.0 * abs(pos[2] - NOMINAL_Z)
+                - 2.0 * abs(pos[2] - self.sim.standing_z)
                 - 0.001 * self.sim.power()
                 + 0.1
             )
