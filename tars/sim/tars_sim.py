@@ -77,6 +77,8 @@ class TarsSim:
                       for n in JOINT_NAMES}
         self._dof = {n: self.model.jnt_dofadr[self.model.joint(n).id]
                      for n in JOINT_NAMES}
+        self.foot_geoms = (self.model.geom("foot_l").id,
+                           self.model.geom("foot_r").id)
 
         # map actuators to their joint dof (for an energy proxy)
         self.act_dof = []
@@ -165,6 +167,22 @@ class TarsSim:
             p += abs(self.data.actuator_force[i] * self.data.qvel[dof])
         return p
 
+    def contacts(self) -> tuple[bool, bool]:
+        """(left foot on ground, right foot on ground)."""
+        hit = [False, False]
+        for i in range(self.data.ncon):
+            c = self.data.contact[i]
+            for j, gid in enumerate(self.foot_geoms):
+                if c.geom1 == gid or c.geom2 == gid:
+                    hit[j] = True
+        return hit[0], hit[1]
+
+    def servo_load(self) -> float:
+        """Peak actuator force as a fraction of its limit (1.0 = saturated)."""
+        force = np.abs(self.data.actuator_force)
+        limit = np.maximum(np.abs(self.model.actuator_forcerange[:, 0]), 1e-6)
+        return float(np.max(force / limit))
+
 
 # ------------------------------------------------------------------ control
 def scripted_gait(sim: TarsSim, t: float, freq: float, amp: float,
@@ -195,6 +213,7 @@ def run_scripted(duration: float, freq: float, amp: float, lift: float,
     xs, zs, ps = [], [], []
     sl, sr, ll, lr = [], [], [], []
     rl, rr = [], []
+    cl_, cr_, loads = [], [], []
 
     for k in range(n):
         t = k * sim.dt_ctrl
@@ -211,6 +230,10 @@ def run_scripted(duration: float, freq: float, amp: float, lift: float,
         lr.append(sim.joint("lift_r"))
         rl.append(sim.joint("roll_l"))
         rr.append(sim.joint("roll_r"))
+        cl, cr = sim.contacts()
+        cl_.append(cl)
+        cr_.append(cr)
+        loads.append(sim.servo_load())
         if fell_at is None and sim.fallen():
             fell_at = t
             break
@@ -219,6 +242,7 @@ def run_scripted(duration: float, freq: float, amp: float, lift: float,
 
     elapsed = len(xs) * sim.dt_ctrl
     reached = target is not None and bool(xs) and xs[-1] >= target
+    load_arr = np.asarray(loads) if loads else np.zeros(1)
     result = {
         "duration_s": round(elapsed, 2),
         "distance_m": round(xs[-1] if xs else 0.0, 3),
@@ -228,9 +252,15 @@ def run_scripted(duration: float, freq: float, amp: float, lift: float,
         "fell_at_s": None if fell_at is None else round(fell_at, 2),
         "survived": fell_at is None,
         "energy_j": round(energy, 2),
+        "max_servo_load": round(float(load_arr.max()), 2),
+        "pct_over_70_load": round(float((load_arr > 0.7).mean() * 100), 1),
+        "double_support_pct": round(
+            float((np.asarray(cl_) & np.asarray(cr_)).mean() * 100)
+            if cl_ else 0.0, 1),
         "trace": {"x": xs, "z": zs, "pitch": ps,
                   "sl": sl, "sr": sr, "ll": ll, "lr": lr,
-                  "rl": rl, "rr": rr},
+                  "rl": rl, "rr": rr, "cl": cl_, "cr": cr_,
+                  "load": [round(v, 3) for v in loads]},
     }
     return result
 
@@ -253,7 +283,7 @@ class TarsEnv:
         self.task = task
         self.sensor_noise = sensor_noise
         self.randomize = randomize
-        self.obs_dim = 22          # 20 state + sin/cos gait clock
+        self.obs_dim = 24          # 20 state + 2 foot contacts + sin/cos clock
         self.act_dim = 6
         self.rng = np.random.default_rng(seed)
         self.noise_rng = np.random.default_rng(0)
@@ -293,9 +323,11 @@ class TarsEnv:
             base[5:11] += r.normal(0, 0.005, 6)            # joint positions
             base[11:17] += r.normal(0, 0.02, 6)            # joint velocities
             base[17:20] += r.normal(0, 0.02, 3)            # root velocity
+        cl, cr = self.sim.contacts()
+        contact = np.array([float(cl), float(cr)])
         phase = 2.0 * np.pi * 1.0 * self.n_steps / CTRL_HZ   # 1 Hz clock
         clock = np.array([np.sin(phase), np.cos(phase)])
-        return np.concatenate([base, clock]).astype(np.float32)
+        return np.concatenate([base, contact, clock]).astype(np.float32)
 
     def step(self, action: np.ndarray):
         a = np.clip(np.asarray(action, dtype=float), -1.0, 1.0)
@@ -311,6 +343,8 @@ class TarsEnv:
 
         pose = self.sim.pose()
         pos, pitch = pose
+        cl, cr = self.sim.contacts()
+        support = 0.25 if (cl and cr) else 0.0   # reward double support
         if self.task == "turn":
             dyaw = math.atan2(math.sin(self.sim.yaw() - yaw0),
                               math.cos(self.sim.yaw() - yaw0))
@@ -319,7 +353,7 @@ class TarsEnv:
                 - 1.0 * abs(pitch)
                 - 2.0 * abs(pos[2] - self.sim.standing_z)
                 - 0.001 * self.sim.power()
-                + 0.1
+                + 0.1 + support
             )
         else:
             dx = pos[0] - x0
@@ -328,7 +362,7 @@ class TarsEnv:
                 - 1.0 * abs(pitch)
                 - 2.0 * abs(pos[2] - self.sim.standing_z)
                 - 0.001 * self.sim.power()
-                + 0.1
+                + 0.1 + support
             )
         fell = self.sim.fallen(pose)
         if fell:
@@ -364,18 +398,27 @@ def run_policy(policy_path: Path, duration: float = 10.0) -> dict:
 
     env = TarsEnv(max_steps=int(duration * CTRL_HZ), task=task,
                   sensor_noise=data.get("sensor_noise", False))
-    if A.shape[1] != env.obs_dim or A.shape[0] != env.act_dim:
+    if A.shape[1] != env.obs_dim or A.shape[0] % env.act_dim != 0:
         raise SystemExit(
             f"policy is {A.shape[0]}x{A.shape[1]} but the env expects "
-            f"{env.act_dim}x{env.obs_dim}; retrain with train_policy.py")
+            f"{env.act_dim}x{env.obs_dim} (x bins); retrain with train_policy.py")
     obs = env.reset()
     x0 = env.sim.pose()[0][0]
     yaw0 = env.sim.yaw()
     xs, zs, ps = [], [], []
     sl, sr, ll, lr = [], [], [], []
     rl, rr = [], []
+    cl_, cr_, loads = [], [], []
+    bins = max(1, int(data.get("policy_bins", 1)))
     for _ in range(int(duration * CTRL_HZ)):
-        action = np.clip(A @ ((obs - mean) / (std + 1e-8)), -1.0, 1.0)
+        x = (obs - mean) / (std + 1e-8)
+        if bins > 1:
+            act = A.shape[0] // bins
+            ang = (math.atan2(x[-2], x[-1]) + 2 * math.pi) % (2 * math.pi)
+            b = min(bins - 1, int(ang / (2 * math.pi / bins)))
+            action = np.clip(A[b * act:(b + 1) * act] @ x, -1.0, 1.0)
+        else:
+            action = np.clip(A @ x, -1.0, 1.0)
         obs, _, done, _ = env.step(action)
         pos, pitch = env.sim.pose()
         xs.append(pos[0] - x0)
@@ -387,18 +430,29 @@ def run_policy(policy_path: Path, duration: float = 10.0) -> dict:
         lr.append(env.sim.joint("lift_r"))
         rl.append(env.sim.joint("roll_l"))
         rr.append(env.sim.joint("roll_r"))
+        cl, cr = env.sim.contacts()
+        cl_.append(cl)
+        cr_.append(cr)
+        loads.append(env.sim.servo_load())
         if done:
             break
 
     elapsed = len(xs) / CTRL_HZ
+    load_arr = np.asarray(loads) if loads else np.zeros(1)
     return {
         "duration_s": round(elapsed, 2),
         "distance_m": round(xs[-1], 3) if xs else 0.0,
         "avg_speed_m_s": round(xs[-1] / elapsed, 3) if xs and elapsed else 0.0,
         "survived": not env.sim.fallen(),
+        "max_servo_load": round(float(load_arr.max()), 2),
+        "pct_over_70_load": round(float((load_arr > 0.7).mean() * 100), 1),
+        "double_support_pct": round(
+            float((np.asarray(cl_) & np.asarray(cr_)).mean() * 100)
+            if cl_ else 0.0, 1),
         "trace": {"x": xs, "z": zs, "pitch": ps,
                   "sl": sl, "sr": sr, "ll": ll, "lr": lr,
-                  "rl": rl, "rr": rr},
+                  "rl": rl, "rr": rr, "cl": cl_, "cr": cr_,
+                  "load": [round(v, 3) for v in loads]},
     }
 
 

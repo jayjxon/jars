@@ -21,7 +21,7 @@ def render(trace: dict, out_path: Path, fps: int = 30, src_hz: int = 50):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.animation import FFMpegWriter, FuncAnimation
-    from matplotlib.patches import Rectangle
+    from matplotlib.patches import Circle, Rectangle
     from matplotlib.transforms import Affine2D
 
     x = np.asarray(trace["x"])
@@ -34,6 +34,9 @@ def render(trace: dict, out_path: Path, fps: int = 30, src_hz: int = 50):
     lr = np.asarray(trace.get("lr", np.zeros(n)))
     rl = np.asarray(trace.get("rl", np.zeros(n)))
     rr = np.asarray(trace.get("rr", np.zeros(n)))
+    cl = np.asarray(trace.get("cl", np.zeros(n, dtype=bool)))
+    cr = np.asarray(trace.get("cr", np.zeros(n, dtype=bool)))
+    load = np.asarray(trace.get("load", np.zeros(n)))
 
     step = max(1, int(round(src_hz / fps)))
     fps = src_hz / step          # what the writer actually gets
@@ -61,6 +64,14 @@ def render(trace: dict, out_path: Path, fps: int = 30, src_hz: int = 50):
     leg_r = patch(0.06, 0.20, "#f58518", alpha=0.9)
     foot_l = patch(0.09, 0.012, "#2a2a2a", z_=4)
     foot_r = patch(0.09, 0.012, "#2a2a2a", z_=4)
+    dots = [Circle((0, 0), 0.008, color="0.45", zorder=6) for _ in range(2)]
+    for d in dots:
+        ax.add_patch(d)
+    load_bar = Rectangle((0.76, 0.90), 0.02, 0.03, transform=ax.transAxes,
+                         facecolor="#2ecc71", edgecolor="k", lw=0.5, zorder=6)
+    ax.add_patch(load_bar)
+    ax.text(0.76, 0.95, "servo load", transform=ax.transAxes, fontsize=8,
+            family="monospace", color="0.4")
     label = ax.text(0.02, 0.92, "", transform=ax.transAxes, family="monospace",
                     fontsize=10, va="top")
 
@@ -79,8 +90,9 @@ def render(trace: dict, out_path: Path, fps: int = 30, src_hz: int = 50):
 
         place(torso, xi, zi, 0.10, 0.20, pi, pivot="center")
 
-        for rect, foot, s, lift, roll in ((leg_l, foot_l, sl[i], ll[i], rl[i]),
-                                         (leg_r, foot_r, sr[i], lr[i], rr[i])):
+        for rect, foot, s, lift, roll, contact, dot in (
+                (leg_l, foot_l, sl[i], ll[i], rl[i], cl[i], dots[0]),
+                (leg_r, foot_r, sr[i], lr[i], rr[i], cr[i], dots[1])):
             hx = xi + lift * math.sin(pi)
             hz = zi + lift * math.cos(pi)
             ang = s + pi
@@ -89,10 +101,16 @@ def render(trace: dict, out_path: Path, fps: int = 30, src_hz: int = 50):
             foot_x = hx - length * math.sin(ang)
             foot_z = hz - length * math.cos(ang)
             place(foot, foot_x, foot_z, 0.09, 0.012, ang, pivot="center")
+            dot.center = (foot_x, foot_z)
+            dot.set_color("#2ecc71" if contact else "0.45")
+
+        load_bar.set_width(float(min(1.0, load[i])) * 0.20)
+        load_bar.set_facecolor("#2ecc71" if load[i] < 0.7 else "#e74c3c")
 
         label.set_text(f"t={i / src_hz:5.2f}s   x={xi:5.2f}m   "
-                       f"pitch={math.degrees(pi):+4.0f}deg")
-        return torso, leg_l, leg_r, foot_l, foot_r, label
+                       f"pitch={math.degrees(pi):+4.0f}deg   "
+                       f"load={load[i]:.2f}")
+        return torso, leg_l, leg_r, foot_l, foot_r, label, *dots, load_bar
 
     ani = FuncAnimation(fig, update, frames=frames, interval=1000 / fps,
                         blit=False)

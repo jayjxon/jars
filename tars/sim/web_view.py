@@ -38,7 +38,8 @@ class SimRunner(threading.Thread):
         self.episode = 0
         self.state = {k: 0.0 for k in
                       ("t", "x", "z", "pitch", "yaw", "sl", "sr", "ll", "lr",
-                       "rl", "rr", "speed")} | {"episode": 0, "task": task}
+                       "rl", "rr", "speed", "load")} | {
+            "episode": 0, "task": task, "cl": False, "cr": False}
 
     def run(self):
         env = TarsEnv(max_steps=10**9, task=self.task, randomize=False)
@@ -71,6 +72,8 @@ class SimRunner(threading.Thread):
                 ])
             obs, _, done, _ = env.step(action)
             pos, pitch = env.sim.pose()
+            cl, cr = env.sim.contacts()
+            load = env.sim.servo_load()
 
             with self.lock:
                 self.state = {
@@ -86,6 +89,8 @@ class SimRunner(threading.Thread):
                     "rl": round(env.sim.joint("roll_l"), 3),
                     "rr": round(env.sim.joint("roll_r"), 3),
                     "speed": round(float(env.sim.data.qvel[0]), 3),
+                    "load": round(load, 3),
+                    "cl": bool(cl), "cr": bool(cr),
                     "episode": self.episode,
                     "task": self.task,
                 }
@@ -191,7 +196,8 @@ async function frame(ts) {
   document.getElementById('hud').textContent =
     `t ${s.t.toFixed(2)}s   x ${s.x.toFixed(2)}m   speed ${s.speed.toFixed(2)}m/s\n` +
     `pitch ${(s.pitch*57.2958).toFixed(0)}deg   yaw ${(s.yaw*57.2958).toFixed(0)}deg   ` +
-    `episode ${s.episode}   task ${s.task}`;
+    `episode ${s.episode}   task ${s.task}\n` +
+    `contact L${s.cl ? '#' : '.'} R${s.cr ? '#' : '.'}   servo load ${(s.load*100).toFixed(0)}%`;
 }
 requestAnimationFrame(frame);
 </script>

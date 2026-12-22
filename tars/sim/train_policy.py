@@ -27,8 +27,15 @@ from tars_sim import CTRL_HZ, TarsEnv  # noqa: E402
 HERE = Path(__file__).resolve().parent
 
 
-def policy_action(A, mean, std, obs):
-    return np.clip(A @ ((obs - mean) / (std + 1e-8)), -1.0, 1.0)
+def policy_action(A, mean, std, obs, bins=1):
+    """Linear action, or one linear map per gait-phase bin (a cheap CPG)."""
+    x = (obs - mean) / (std + 1e-8)
+    if bins > 1:
+        act = A.shape[0] // bins
+        ang = (math.atan2(x[-2], x[-1]) + 2 * math.pi) % (2 * math.pi)
+        b = min(bins - 1, int(ang / (2 * math.pi / bins)))
+        A = A[b * act:(b + 1) * act]
+    return np.clip(A @ x, -1.0, 1.0)
 
 
 # One env per worker process, built by the initializer (MuJoCo objects don't
@@ -45,17 +52,17 @@ def _init_worker(cfg):
 
 
 def _worker_rollout(job):
-    A, mean, std, seed = job
+    A, mean, std, seed, bins = job
     A, mean, std = (np.asarray(v) for v in (A, mean, std))
     _WORKER_ENV.rng = np.random.default_rng(seed)   # reproducible per job
-    return rollout(_WORKER_ENV, A, mean, std, _WORKER_ENV.max_steps)
+    return rollout(_WORKER_ENV, A, mean, std, _WORKER_ENV.max_steps, bins)
 
 
-def rollout(env, A, mean, std, steps):
+def rollout(env, A, mean, std, steps, bins=1):
     obs = env.reset(randomize=env.randomize)
     total = 0.0
     for _ in range(steps):
-        obs, reward, done, _ = env.step(policy_action(A, mean, std, obs))
+        obs, reward, done, _ = env.step(policy_action(A, mean, std, obs, bins))
         total += reward
         if done:
             break
@@ -75,7 +82,7 @@ def obs_stats(env, episodes, steps, rng):
     return data.mean(axis=0), data.std(axis=0) + 1e-8
 
 
-def evaluate(env, A, mean, std, steps, episodes=3):
+def evaluate(env, A, mean, std, steps, episodes=3, bins=1):
     """Same perturbation sequence every call, so scores are comparable."""
     rng = np.random.default_rng(1234)
     turn = getattr(env, "task", "walk") == "turn"
@@ -86,7 +93,7 @@ def evaluate(env, A, mean, std, steps, episodes=3):
         yaw0 = env.sim.yaw()
         elapsed = 0
         for k in range(steps):
-            obs, _, done, _ = env.step(policy_action(A, mean, std, obs))
+            obs, _, done, _ = env.step(policy_action(A, mean, std, obs, bins))
             elapsed = k + 1
             if done:
                 break
@@ -139,6 +146,8 @@ def main():
                     help="override hip/leg servo torque in Nm (stronger servos)")
     ap.add_argument("--workers", type=int, default=4,
                     help="parallel rollout processes (1 = sequential)")
+    ap.add_argument("--policy-bins", type=int, default=1,
+                    help="phase-indexed policy: one linear map per gait-phase bin")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, default=HERE / "policies" / "forward_ars.json")
     ap.add_argument("--header", type=Path, default=None,
@@ -154,7 +163,8 @@ def main():
     unit = "deg" if args.task == "turn" else "m"
 
     mean, std = obs_stats(env, episodes=4, steps=steps, rng=rng)
-    A = np.zeros((env.act_dim, env.obs_dim))
+    bins = max(1, args.policy_bins)
+    A = np.zeros((env.act_dim * bins, env.obs_dim))
     best_A, best_key = A.copy(), (-1.0, -1e9)   # (survival rate, distance)
 
     cfg = {"steps": steps, "task": args.task, "sensor_noise": args.sensor_noise,
@@ -171,9 +181,9 @@ def main():
             for j, d in enumerate(deltas):
                 seed = args.seed * 100000 + it * 1000 + j
                 jobs.append(((A + args.noise * d).tolist(), mean.tolist(),
-                             std.tolist(), seed))
+                             std.tolist(), seed, bins))
                 jobs.append(((A - args.noise * d).tolist(), mean.tolist(),
-                             std.tolist(), seed + 500))
+                             std.tolist(), seed + 500, bins))
             results = list(pool.map(_worker_rollout, jobs))
             r_pos, r_neg = results[0::2], results[1::2]
         else:
@@ -181,9 +191,9 @@ def main():
             for j, d in enumerate(deltas):
                 seed = args.seed * 100000 + it * 1000 + j
                 env.rng = np.random.default_rng(seed)
-                r_pos.append(rollout(env, A + args.noise * d, mean, std, steps))
+                r_pos.append(rollout(env, A + args.noise * d, mean, std, steps, bins))
                 env.rng = np.random.default_rng(seed + 500)
-                r_neg.append(rollout(env, A - args.noise * d, mean, std, steps))
+                r_neg.append(rollout(env, A - args.noise * d, mean, std, steps, bins))
 
         scores = np.maximum(r_pos, r_neg)
         order = np.argsort(scores)[-args.top:]
@@ -194,7 +204,7 @@ def main():
 
         mean_score = float(scores[order].mean())
         if it % 5 == 0 or it == args.iterations - 1:
-            dist, surv, speed = evaluate(env, A, mean, std, steps)
+            dist, surv, speed = evaluate(env, A, mean, std, steps, bins=bins)
             key = (surv, dist)
             if key > best_key:
                 best_key, best_A = key, A.copy()
@@ -202,13 +212,14 @@ def main():
                   f"eval {dist:7.2f} {unit}  {speed:6.2f} {unit}/s  survived {surv:.0%}",
                   flush=True)
 
-    dist, surv, speed = evaluate(env, best_A, mean, std, steps, episodes=5)
+    dist, surv, speed = evaluate(env, best_A, mean, std, steps, episodes=5, bins=bins)
     print(f"\nbest policy: {dist:.2f} {unit} at {speed:.2f} {unit}/s, survived {surv:.0%}")
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps({
         "task": args.task,
         "sensor_noise": args.sensor_noise,
+        "policy_bins": bins,
         "A": best_A.tolist(), "mean": mean.tolist(), "std": std.tolist(),
         "eval_distance_m": dist, "eval_speed_m_s": speed, "eval_survived": surv,
     }, indent=2))
