@@ -1,0 +1,8 @@
+Hey, did you get the servo mounts printed?
+Yeah, but the left leg keeps stalling when it swings forward.
+Sounds like the lift joint isn't clearing. What does the simulator say?
+It survived ten steps. Barely.
+Ha. Barely is how it always starts.
+Do you think we should ask TARS what it thinks?
+I don't know, does it even have opinions yet?
+Everything has opinions. Most of them are just badly formatted.

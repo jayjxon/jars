@@ -1,0 +1,104 @@
+# TARS-mini project plan
+
+A walking, talking mini TARS: 3D-printed monolith on two servo-driven leg
+panels, a deterministic gait MCU, and a Gemini brain with ambient listening.
+
+## Goals
+
+1. A robot that walks across a desk without falling (the hard part).
+2. A voice that talks in TARS's dry register, keeping a robotic edge.
+3. Ambient listening: wake word plus "eavesdrop and decide to chime in",
+   without keeping a paid Live session open.
+4. Reproducible build: `nix develop` gives you everything.
+
+## Architecture
+
+| Layer | Runs on | Responsibility |
+|---|---|---|
+| Gait | ESP32-S3 | 50 Hz servo loop, safety limits, IMU |
+| Brain | Pi 5 / Rubik Pi 3 | ASR, relevance gate, Gemini, face, TTS |
+| Cloud | Gemini API | Live voice, interjection judgement |
+| Simulation | laptop / dev shell | MuJoCo gait tuning + RL training |
+
+Split rule: **everything time-critical stays on the MCU**; everything that
+can tolerate 300 ms of latency goes on the SBC.
+
+## Phases
+
+### Phase 0 - Sim and paper design (1 week, $0)
+- [x] MuJoCo model of the 4-joint TARS mechanism (`tars/sim/tars.xml`)
+- [x] Scripted gait baseline + RL env skeleton (`tars/sim/tars_sim.py`)
+- [ ] Tune gait parameters in sim until it walks 10 steps without falling
+- [ ] Freeze the frame CAD dimensions from the sim
+
+Exit check: `python tars/sim/tars_sim.py --duration 10` survives.
+
+### Phase 1 - One leg on the bench (1-2 weeks, ~$60)
+- [ ] Print the frame, buy the buy-first list (see BOM)
+- [ ] ESP32 + PCA9685 + 2 servos, run `POSE`/`LIFT` commands
+- [ ] Calibrate servo neutral and limits
+- [ ] Measure real torque vs the sim's assumptions
+
+Exit check: a single leg lifts, swings and holds under its own weight.
+
+### Phase 2 - Walk (2-4 weeks, ~$120)
+- [ ] Both legs mounted, IMU feedback
+- [ ] Port the scripted gait from Python to the `.ino`
+- [ ] Fall-safe: STOP on tilt > 30 degrees
+- [ ] Optional: train an RL policy in sim, export ONNX, run on MCU
+
+Exit check: 10 consecutive steps on carpet without falling.
+
+### Phase 3 - Brain (2-3 weeks, ~$150)
+- [ ] Pi 5 + mic + amp + speaker
+- [ ] Gemini text mode, then Live mode
+- [ ] Tool layer: `walk`, `stop`, `set_pose`, `set_lift`, `set_face`, `get_status`
+- [ ] MCP server so other clients can drive the robot
+- [ ] TARS persona + humor setting
+- [ ] Face display (text/braille, eye slots)
+- [ ] Voice DSP chain (see PLAN notes below)
+
+Exit check: "hey TARS, what do you think of this plan?" gets a spoken reply
+in under 2 s.
+
+### Phase 4 - Ambient listening (2 weeks, $0 extra)
+- [ ] Wake word (openWakeWord / esp-sr)
+- [ ] VAD-gated local transcript, rolling 3 minutes
+- [ ] Relevance gate (`ambient_gate.py`) with cooldown
+- [ ] Auto-close Live session after 20 s of silence
+
+Exit check: it chimes in once during a 10-minute conversation and stays
+quiet otherwise.
+
+### Phase 5 - Polish
+- [ ] TPU feet, panel paint and braille decals
+- [ ] Arms/gripper (optional deluxe)
+- [ ] Battery runtime measurement and power tuning
+
+## Cost and time
+
+| Item | Estimate |
+|---|---|
+| Hardware (Tier 2 BOM) | $350-500 |
+| Tools | +$80 |
+| Total time | 8-12 weeks at hobby pace |
+
+## Risks
+
+| Risk | Mitigation |
+|---|---|
+| Gait tuning eats weeks | RL in sim + domain randomization; keep the scripted gait as fallback |
+| Servos strip under load | MG996R minimum; forcerange limits in sim; buy spares |
+| Battery brownouts | Separate servo rail, bulk caps, fuse |
+| Gemini API changes | Isolate in `gemini_live.py`, keep a mock mode |
+| It looks right but can't walk | The hidden lift DoF is mandatory; validate joints before aesthetics |
+| Microphone hears TARS itself | AEC before streaming; mic and speaker on different panels |
+
+## Design decisions (and why)
+
+- **MCU owns the gait.** Linux jitter + Wi-Fi + LLM spikes = falls.
+- **Cloud AI first.** A Pi 5 + Gemini beats a local 1.5B model on quality;
+  the AI HAT+ 2 stays optional.
+- **Print structural parts in PETG, feet in TPU.** PLA joints creep and snap.
+- **Search links in the BOM, not ASINs.** Product IDs rot; searches survive.
+- **Mock modes everywhere.** You can develop the whole stack with no API key.

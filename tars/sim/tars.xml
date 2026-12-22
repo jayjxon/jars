@@ -1,0 +1,53 @@
+<mujoco model="tars-mini">
+  <!-- Mini TARS: torso + two leg panels, each with a swing hinge and the
+       hidden translational lift joint that makes the walk possible. -->
+
+  <compiler angle="radian" autolimits="true"/>
+  <option timestep="0.002" integrator="implicitfast" gravity="0 0 -9.81"/>
+
+  <default>
+    <geom friction="1.0 0.02 0.001" rgba="0.82 0.82 0.76 1" condim="3"/>
+    <joint damping="0.02" armature="0.002"/>
+  </default>
+
+  <worldbody>
+    <light pos="0 0 2" dir="0 0 -1" diffuse="0.8 0.8 0.8"/>
+    <geom name="floor" type="plane" size="4 4 0.1" rgba="0.16 0.16 0.18 1"
+          friction="0.9 0.02 0.001"/>
+
+    <body name="torso" pos="0 0 0.228">
+      <freejoint name="root"/>
+      <geom name="torso" type="box" size="0.05 0.03 0.10" mass="0.5"
+            rgba="0.85 0.85 0.80 1"/>
+
+      <body name="leg_l" pos="0.085 0 0">
+        <joint name="lift_l" type="slide" axis="0 0 1" range="-0.025 0.025" damping="1"/>
+        <joint name="swing_l" type="hinge" axis="0 1 0" range="-1.0 1.0"/>
+        <geom name="leg_l" type="box" size="0.03 0.03 0.10" pos="0 0 -0.10" mass="0.15"/>
+        <geom name="foot_l" type="box" size="0.045 0.032 0.006" pos="0 0 -0.206"
+              mass="0.02" friction="1.2 0.05 0.001" rgba="0.20 0.20 0.22 1"/>
+      </body>
+
+      <body name="leg_r" pos="-0.085 0 0">
+        <joint name="lift_r" type="slide" axis="0 0 1" range="-0.025 0.025" damping="1"/>
+        <joint name="swing_r" type="hinge" axis="0 1 0" range="-1.0 1.0"/>
+        <geom name="leg_r" type="box" size="0.03 0.03 0.10" pos="0 0 -0.10" mass="0.15"/>
+        <geom name="foot_r" type="box" size="0.045 0.032 0.006" pos="0 0 -0.206"
+              mass="0.02" friction="1.2 0.05 0.001" rgba="0.20 0.20 0.22 1"/>
+      </body>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <!-- rack-and-pinion style lift, one per leg -->
+    <position name="lift_l" joint="lift_l" kp="400" kv="10"
+              ctrlrange="-0.025 0.025" forcerange="-60 60"/>
+    <position name="lift_r" joint="lift_r" kp="400" kv="10"
+              ctrlrange="-0.025 0.025" forcerange="-60 60"/>
+    <!-- leg swing, metal-gear servo class -->
+    <position name="swing_l" joint="swing_l" kp="12" kv="0.6"
+              ctrlrange="-1.0 1.0" forcerange="-2 2"/>
+    <position name="swing_r" joint="swing_r" kp="12" kv="0.6"
+              ctrlrange="-1.0 1.0" forcerange="-2 2"/>
+  </actuator>
+</mujoco>

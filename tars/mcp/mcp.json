@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "tars": {
+      "command": "python",
+      "args": ["/home/jj/projects/jars/tars/mcp/tars_mcp.py"],
+      "env": {
+        "TARS_SERIAL": ""
+      }
+    }
+  }
+}
