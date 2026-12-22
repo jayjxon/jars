@@ -47,7 +47,7 @@
 
         # Physics only: nix develop .#sim
         sim = mkShell {
-          packages = [ (python.withPackages simPackages) ];
+          packages = [ (python.withPackages simPackages) pkgs.uv ];
           hook = ''
             echo "TARS-mini sim shell  (python tars/sim/tars_sim.py --help)"
           '';

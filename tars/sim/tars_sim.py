@@ -389,19 +389,27 @@ def run_rl_check(steps: int = 500, seed: int = 0) -> dict:
 
 # ---------------------------------------------------------------- policy
 def run_policy(policy_path: Path, duration: float = 10.0) -> dict:
-    """Replay a policy trained by train_policy.py."""
+    """Replay a policy trained by train_policy.py or ppo_train.py."""
     data = json.loads(Path(policy_path).read_text())
     task = data.get("task", "walk")
-    A = np.array(data["A"])
-    mean = np.array(data["mean"])
-    std = np.array(data["std"])
 
     env = TarsEnv(max_steps=int(duration * CTRL_HZ), task=task,
                   sensor_noise=data.get("sensor_noise", False))
-    if A.shape[1] != env.obs_dim or A.shape[0] % env.act_dim != 0:
-        raise SystemExit(
-            f"policy is {A.shape[0]}x{A.shape[1]} but the env expects "
-            f"{env.act_dim}x{env.obs_dim} (x bins); retrain with train_policy.py")
+
+    mlp = None
+    if data.get("kind") == "mlp":
+        mlp = [(np.array(layer["W"]), np.array(layer["b"]))
+               for layer in data["layers"]]
+    else:
+        A = np.array(data["A"])
+        mean = np.array(data["mean"])
+        std = np.array(data["std"])
+        bins = max(1, int(data.get("policy_bins", 1)))
+        if A.shape[1] != env.obs_dim or A.shape[0] % env.act_dim != 0:
+            raise SystemExit(
+                f"policy is {A.shape[0]}x{A.shape[1]} but the env expects "
+                f"{env.act_dim}x{env.obs_dim} (x bins); retrain with train_policy.py")
+
     obs = env.reset()
     x0 = env.sim.pose()[0][0]
     yaw0 = env.sim.yaw()
@@ -409,16 +417,23 @@ def run_policy(policy_path: Path, duration: float = 10.0) -> dict:
     sl, sr, ll, lr = [], [], [], []
     rl, rr = [], []
     cl_, cr_, loads = [], [], []
-    bins = max(1, int(data.get("policy_bins", 1)))
     for _ in range(int(duration * CTRL_HZ)):
-        x = (obs - mean) / (std + 1e-8)
-        if bins > 1:
-            act = A.shape[0] // bins
-            ang = (math.atan2(x[-2], x[-1]) + 2 * math.pi) % (2 * math.pi)
-            b = min(bins - 1, int(ang / (2 * math.pi / bins)))
-            action = np.clip(A[b * act:(b + 1) * act] @ x, -1.0, 1.0)
+        if mlp is not None:
+            x = obs.astype(np.float64)
+            for i, (W, b) in enumerate(mlp):
+                x = W @ x + b
+                if i < len(mlp) - 1:
+                    x = np.tanh(x)
+            action = np.clip(x, -1.0, 1.0)
         else:
-            action = np.clip(A @ x, -1.0, 1.0)
+            x = (obs - mean) / (std + 1e-8)
+            if bins > 1:
+                act = A.shape[0] // bins
+                ang = (math.atan2(x[-2], x[-1]) + 2 * math.pi) % (2 * math.pi)
+                b = min(bins - 1, int(ang / (2 * math.pi / bins)))
+                action = np.clip(A[b * act:(b + 1) * act] @ x, -1.0, 1.0)
+            else:
+                action = np.clip(A @ x, -1.0, 1.0)
         obs, _, done, _ = env.step(action)
         pos, pitch = env.sim.pose()
         xs.append(pos[0] - x0)

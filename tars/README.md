@@ -120,6 +120,10 @@ Read `docs/PLAN.md` for phases, `docs/BOM.md` for the shopping list, and
   72% of the time (peaking at 100%), so it has no torque margin - which is
   why any disturbance ends it. The documented state of the art for this
   morphology is ~0.1 m/s; speed comes from rolling, not walking.
+- **PPO didn't beat ARS.** stable-baselines3 at 200k steps: 0.14 m (1.08 Nm)
+  and 0.17 m (2.0 Nm), both falling. At 2 Nm saturation fell to 18% of
+  steps, so torque is not the remaining bottleneck - the mechanism and
+  controller are.
 - **Scripted gait is a baseline only.** It survives the optimistic model at
   ~2 cm/s and falls quickly under realistic physics; it exists to compare
   against the learned policies.

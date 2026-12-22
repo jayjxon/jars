@@ -61,6 +61,10 @@ Exit check: a single leg lifts, swings and holds under its own weight.
   - Sensor noise (IMU bias drift + white noise): the clean policy falls
     (-0.12 m) and noise-trained ARS converges to standing still. No
     robustness margin to trade.
+  - PPO (stable-baselines3, 200k steps, 8 envs): 0.143 m at 1.08 Nm and
+    0.172 m at 2.0 Nm, both fell. At 2 Nm servo saturation drops from 74%
+    to 18% of steps yet it still falls - control/mechanism, not torque, is
+    the bottleneck.
   - Documented state of the art for this morphology is ~0.1 m/s; rolling is
     the proven speed mode.
 
