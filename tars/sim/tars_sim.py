@@ -155,6 +155,7 @@ def run_scripted(duration: float, freq: float, amp: float, lift: float,
     energy = 0.0
     fell_at = None
     xs, zs, ps = [], [], []
+    sl, sr, ll, lr = [], [], [], []
 
     for k in range(n):
         t = k * sim.dt_ctrl
@@ -165,6 +166,10 @@ def run_scripted(duration: float, freq: float, amp: float, lift: float,
         xs.append(pos[0] - x0)
         zs.append(pos[2])
         ps.append(pitch)
+        sl.append(sim.joint("swing_l"))
+        sr.append(sim.joint("swing_r"))
+        ll.append(sim.joint("lift_l"))
+        lr.append(sim.joint("lift_r"))
         if fell_at is None and sim.fallen():
             fell_at = t
             break
@@ -182,7 +187,8 @@ def run_scripted(duration: float, freq: float, amp: float, lift: float,
         "fell_at_s": None if fell_at is None else round(fell_at, 2),
         "survived": fell_at is None,
         "energy_j": round(energy, 2),
-        "trace": {"x": xs, "z": zs, "pitch": ps},
+        "trace": {"x": xs, "z": zs, "pitch": ps,
+                  "sl": sl, "sr": sr, "ll": ll, "lr": lr},
     }
     return result
 
@@ -195,16 +201,37 @@ class TarsEnv:
     act:  4 continuous values in [-1, 1] -> lift/swing targets
     """
 
-    def __init__(self, max_steps: int = 2000):
+    def __init__(self, max_steps: int = 2000, seed: int = 0):
         self.sim = TarsSim()
         self.max_steps = max_steps
         self.n_steps = 0
-        self.obs_dim = 14
+        self.obs_dim = 16          # + sin/cos gait clock
         self.act_dim = 4
+        self.rng = np.random.default_rng(seed)
 
-    def reset(self):
+    def reset(self, randomize: bool = False, rng=None):
+        """Reset; with randomize, add manufacturing-tolerance noise so the
+        policy can't overfit to one exact initial state."""
         self.n_steps = 0
-        return self.sim.reset()
+        self.sim.reset()
+        if randomize:
+            r = rng or self.rng
+            d = self.sim.data
+            for name in ("swing_l", "swing_r"):
+                d.qpos[self.sim._qpos[name]] += r.uniform(-0.03, 0.03)
+            for name in ("lift_l", "lift_r"):
+                d.qpos[self.sim._qpos[name]] += r.uniform(-0.002, 0.002)
+            d.qpos[0] += r.uniform(-0.002, 0.002)
+            d.qpos[2] += r.uniform(-0.003, 0.003)
+            d.qvel[:] += r.uniform(-0.01, 0.01, size=d.qvel.shape)
+            mujoco.mj_forward(self.sim.model, d)
+        return self.obs()
+
+    def obs(self, pose=None) -> np.ndarray:
+        base = self.sim.obs(pose)
+        phase = 2.0 * np.pi * 1.0 * self.n_steps / CTRL_HZ   # 1 Hz clock
+        clock = np.array([np.sin(phase), np.cos(phase)], dtype=np.float32)
+        return np.concatenate([base, clock])
 
     def step(self, action: np.ndarray):
         a = np.clip(np.asarray(action, dtype=float), -1.0, 1.0)
@@ -229,7 +256,7 @@ class TarsEnv:
             reward -= 50.0     # falling is not a locomotion strategy
         done = fell or self.n_steps >= self.max_steps
         info = {"x": float(pos[0]), "z": float(pos[2]), "pitch": float(pitch)}
-        return self.sim.obs(pose), float(reward), done, info
+        return self.obs(pose), float(reward), done, info
 
 
 def run_rl_check(steps: int = 500, seed: int = 0) -> dict:
@@ -255,9 +282,14 @@ def run_policy(policy_path: Path, duration: float = 10.0) -> dict:
     std = np.array(data["std"])
 
     env = TarsEnv(max_steps=int(duration * CTRL_HZ))
+    if A.shape[1] != env.obs_dim:
+        raise SystemExit(
+            f"policy expects {A.shape[1]} observations but the env provides "
+            f"{env.obs_dim}; retrain with train_policy.py")
     obs = env.reset()
     x0 = env.sim.pose()[0][0]
     xs, zs, ps = [], [], []
+    sl, sr, ll, lr = [], [], [], []
     for _ in range(int(duration * CTRL_HZ)):
         action = np.clip(A @ ((obs - mean) / (std + 1e-8)), -1.0, 1.0)
         obs, _, done, _ = env.step(action)
@@ -265,6 +297,10 @@ def run_policy(policy_path: Path, duration: float = 10.0) -> dict:
         xs.append(pos[0] - x0)
         zs.append(pos[2])
         ps.append(pitch)
+        sl.append(env.sim.joint("swing_l"))
+        sr.append(env.sim.joint("swing_r"))
+        ll.append(env.sim.joint("lift_l"))
+        lr.append(env.sim.joint("lift_r"))
         if done:
             break
 
@@ -274,7 +310,8 @@ def run_policy(policy_path: Path, duration: float = 10.0) -> dict:
         "distance_m": round(xs[-1], 3) if xs else 0.0,
         "avg_speed_m_s": round(xs[-1] / elapsed, 3) if xs and elapsed else 0.0,
         "survived": not env.sim.fallen(),
-        "trace": {"x": xs, "z": zs, "pitch": ps},
+        "trace": {"x": xs, "z": zs, "pitch": ps,
+                  "sl": sl, "sr": sr, "ll": ll, "lr": lr},
     }
 
 
@@ -386,6 +423,8 @@ def main():
                     help="walk this far forward, then stop (closed loop in sim)")
     ap.add_argument("--policy", type=Path, default=None,
                     help="play a trained policy JSON (see train_policy.py)")
+    ap.add_argument("--video", type=Path, default=None,
+                    help="render the run to an mp4 (see visualize.py)")
     ap.add_argument("--json", action="store_true", help="machine-readable metrics")
     ap.add_argument("--plot", type=Path, help="save x/z/pitch plot to this file")
     ap.add_argument("--rl-check", action="store_true", help="run the RL env with random actions")
@@ -403,10 +442,12 @@ def main():
                            target=args.target)
 
     if "trace" in out:
+        trace = out.pop("trace")
         if args.plot:
-            plot_trace(out.pop("trace"), args.plot)
-        else:
-            out.pop("trace")
+            plot_trace(trace, args.plot)
+        if args.video:
+            from visualize import render
+            render(trace, args.video)
         if args.plot and "trace" in out:
             plot_trace(out.pop("trace"), args.plot)
         else:

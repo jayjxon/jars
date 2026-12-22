@@ -13,6 +13,7 @@ tars/
 │   ├── tars.xml          MuJoCo model (torso + 2 legs, swing + hidden lift DoF)
 │   ├── tars_sim.py       scripted gait baseline, RL env, capability battery, playback
 │   ├── train_policy.py   ARS training -> policy JSON + C header for the firmware
+│   ├── visualize.py      render a run to mp4 (2D side view from joint states)
 │   └── policies/         trained policies
 ├── brain/
 │   ├── tars_persona.py   prompt + humor setting
@@ -39,6 +40,7 @@ nix develop
 
 # simulator
 python tars/sim/tars_sim.py --duration 8 --plot /tmp/gait.png
+python tars/sim/tars_sim.py --duration 8 --video /tmp/gait.mp4
 python tars/sim/tars_sim.py --rl-check
 
 # train a walking policy (ARS) and replay it
@@ -107,10 +109,13 @@ Read `docs/PLAN.md` for phases, `docs/BOM.md` for the shopping list, and
 - **Forward/backward only.** No yaw or strafe degree of freedom exists in the
   mechanism, so TARS cannot turn or walk sideways. Target-seeking is available
   in the simulator (`--target`) where position is known, not on the real robot.
-- **Learned gait is fast but unstable.** ARS (`train_policy.py`) reaches
-  ~0.36 m/s - 15x the scripted gait - but falls within 1-2 s; with a fall
-  penalty it still prefers distance over survival. A stable learned gait
-  needs more reward engineering or the extra DoF from a hip-roll joint.
+- **Learned gait is nominal-only.** ARS (`train_policy.py`) reaches
+  0.3-0.45 m/s in the unperturbed sim, but the policy is chaotic: a 1e-12
+  weight change flips it between walking and falling. With domain
+  randomization (joint/pose/velocity noise on every episode) no linear
+  policy survives - the best is the one that stands still. The 4-DoF
+  mechanism is underactuated for balance; hip roll (option A) is the
+  enabling change.
 - **Slow scripted gait.** The collision-free biped layout walks ~2 cm/s with
   the hand-tuned controller (it survives indefinitely but inches along).
   A learned gait is the path to real speed.

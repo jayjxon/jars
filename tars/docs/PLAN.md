@@ -112,11 +112,11 @@ quiet otherwise.
 - **Duty-cycle the brain.** A Pi 5 has no phone-like sleep and idles at
   ~2.7 W; power-gate it behind a MOSFET and keep the wake word on the ESP32
   for ~100 h standby instead of ~9 h. Detach idle servos (done in firmware).
-- **Cloud AI first.** Gemini beats a local 1.5B model on quality; the
-  AI HAT+ 2 stays optional.
+- **Cloud AI first.** Gemini beats a local 1.5B model on quality, so all
+  heavy inference stays off the robot.
 - **Pi Zero 2 W is the default brain.** It streams Gemini, runs wake
-  word/VAD and drives the display at ~0.5-1.5 W. A Pi 5 is only needed for
-  local ASR/gate models or a heavy UI. The AI HAT is not needed at all.
+  word/VAD and drives the display at ~0.5-1.5 W. A Pi 5 is only worth it for
+  local ASR/gate models or a heavy UI.
 - **Print structural parts in PETG, feet in TPU.** PLA joints creep and snap.
 - **Search links in the BOM, not ASINs.** Product IDs rot; searches survive.
 - **Mock modes everywhere.** You can develop the whole stack with no API key.

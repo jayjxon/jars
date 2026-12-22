@@ -29,7 +29,7 @@ def policy_action(A, mean, std, obs):
 
 
 def rollout(env, A, mean, std, steps):
-    obs = env.reset()
+    obs = env.reset(randomize=True)
     total = 0.0
     for _ in range(steps):
         obs, reward, done, _ = env.step(policy_action(A, mean, std, obs))
@@ -53,9 +53,11 @@ def obs_stats(env, episodes, steps, rng):
 
 
 def evaluate(env, A, mean, std, steps, episodes=3):
+    """Same perturbation sequence every call, so scores are comparable."""
+    rng = np.random.default_rng(1234)
     distances, survived, speeds = [], [], []
     for _ in range(episodes):
-        obs = env.reset()
+        obs = env.reset(randomize=True, rng=rng)
         x0 = env.sim.pose()[0][0]
         elapsed = 0
         for k in range(steps):
@@ -109,7 +111,7 @@ def main():
 
     mean, std = obs_stats(env, episodes=4, steps=steps, rng=rng)
     A = np.zeros((env.act_dim, env.obs_dim))
-    best_A, best_score = A.copy(), -1e9
+    best_A, best_key = A.copy(), (-1.0, -1e9)   # (survival rate, distance)
 
     for it in range(args.iterations):
         deltas = [rng.standard_normal(A.shape) for _ in range(args.directions)]
@@ -126,10 +128,11 @@ def main():
         A += args.step * grad / (args.top * scale)
 
         mean_score = float(scores[order].mean())
-        if mean_score > best_score:
-            best_score, best_A = mean_score, A.copy()
         if it % 5 == 0 or it == args.iterations - 1:
             dist, surv, speed = evaluate(env, A, mean, std, steps)
+            key = (surv, dist)
+            if key > best_key:
+                best_key, best_A = key, A.copy()
             print(f"iter {it:3d}  train {mean_score:8.2f}  "
                   f"eval {dist:6.3f} m  {speed:5.3f} m/s  survived {surv:.0%}",
                   flush=True)

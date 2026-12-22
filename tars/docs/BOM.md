@@ -32,7 +32,6 @@ Print: [Delphant print-in-place TARS](https://www.printables.com/model/225002-ta
 |---|---|---|---|---|
 | Raspberry Pi Zero 2 W | 1 | $15 | [search](https://www.amazon.com/s?k=raspberry+pi+zero+2+w) | **Default brain**: streams Gemini, runs wake word/VAD, drives the display at ~1 W |
 | Raspberry Pi 5 8GB | 0-1 | $80 | [search](https://www.amazon.com/s?k=raspberry+pi+5+8gb) | Upgrade: local Whisper/gate models, heavy UI; +$65 and several watts |
-| Raspberry Pi AI HAT+ 2 | 0-1 | $120-150 | [search](https://www.amazon.com/s?k=raspberry+pi+ai+hat+2) | Only with the Pi 5, only for local LLM/VLM. Not needed for the cloud/Gemini build |
 | microSD 128GB | 1 | $15 | [search](https://www.amazon.com/s?k=sandisk+128gb+microsd) | Or NVMe via HAT |
 | ESP32-S3 DevKitC | 1 | $10 | [search](https://www.amazon.com/s?k=esp32-s3+devkitc) | Real-time gait + servo bridge |
 
@@ -96,7 +95,7 @@ Print: [Delphant print-in-place TARS](https://www.printables.com/model/225002-ta
 | 2 with Pi 5 instead of Zero | +$65 |
 | 2b - option A (hip roll) | +$25-30 |
 | 2 + tools | +$80 |
-| 3 - deluxe (Pi 5 + AI HAT, arms, screen, 2-mic array) | +$200-300 |
+| 3 - deluxe (Pi 5, arms, screen, 2-mic array) | +$200-300 |
 
 ## Weight budget (40 cm build, ~1.5-1.9 kg)
 

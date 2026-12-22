@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 .venv/
 tars_reply.wav
+tars/firmware/tars_gait/policy.h
