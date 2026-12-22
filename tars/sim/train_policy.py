@@ -14,7 +14,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +29,26 @@ HERE = Path(__file__).resolve().parent
 
 def policy_action(A, mean, std, obs):
     return np.clip(A @ ((obs - mean) / (std + 1e-8)), -1.0, 1.0)
+
+
+# One env per worker process, built by the initializer (MuJoCo objects don't
+# pickle). Rollouts are independent, so this scales nearly linearly.
+_WORKER_ENV = None
+
+
+def _init_worker(cfg):
+    global _WORKER_ENV
+    _WORKER_ENV = TarsEnv(max_steps=cfg["steps"], task=cfg["task"],
+                         sensor_noise=cfg["sensor_noise"],
+                         randomize=cfg["randomize"], mass_kg=cfg["mass"],
+                         torque_nm=cfg["torque"], seed=os.getpid() % 100000)
+
+
+def _worker_rollout(job):
+    A, mean, std, seed = job
+    A, mean, std = (np.asarray(v) for v in (A, mean, std))
+    _WORKER_ENV.rng = np.random.default_rng(seed)   # reproducible per job
+    return rollout(_WORKER_ENV, A, mean, std, _WORKER_ENV.max_steps)
 
 
 def rollout(env, A, mean, std, steps):
@@ -115,6 +137,8 @@ def main():
                     help="override total mass in kg (lighter build)")
     ap.add_argument("--torque", type=float, default=None,
                     help="override hip/leg servo torque in Nm (stronger servos)")
+    ap.add_argument("--workers", type=int, default=4,
+                    help="parallel rollout processes (1 = sequential)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, default=HERE / "policies" / "forward_ars.json")
     ap.add_argument("--header", type=Path, default=None,
@@ -133,12 +157,33 @@ def main():
     A = np.zeros((env.act_dim, env.obs_dim))
     best_A, best_key = A.copy(), (-1.0, -1e9)   # (survival rate, distance)
 
+    cfg = {"steps": steps, "task": args.task, "sensor_noise": args.sensor_noise,
+           "randomize": not args.no_randomize, "mass": args.mass,
+           "torque": args.torque}
+    pool = (ProcessPoolExecutor(max_workers=args.workers,
+                                initializer=_init_worker, initargs=(cfg,))
+            if args.workers > 1 else None)
+
     for it in range(args.iterations):
         deltas = [rng.standard_normal(A.shape) for _ in range(args.directions)]
-        r_pos, r_neg = [], []
-        for d in deltas:
-            r_pos.append(rollout(env, A + args.noise * d, mean, std, steps))
-            r_neg.append(rollout(env, A - args.noise * d, mean, std, steps))
+        if pool:
+            jobs = []
+            for j, d in enumerate(deltas):
+                seed = args.seed * 100000 + it * 1000 + j
+                jobs.append(((A + args.noise * d).tolist(), mean.tolist(),
+                             std.tolist(), seed))
+                jobs.append(((A - args.noise * d).tolist(), mean.tolist(),
+                             std.tolist(), seed + 500))
+            results = list(pool.map(_worker_rollout, jobs))
+            r_pos, r_neg = results[0::2], results[1::2]
+        else:
+            r_pos, r_neg = [], []
+            for j, d in enumerate(deltas):
+                seed = args.seed * 100000 + it * 1000 + j
+                env.rng = np.random.default_rng(seed)
+                r_pos.append(rollout(env, A + args.noise * d, mean, std, steps))
+                env.rng = np.random.default_rng(seed + 500)
+                r_neg.append(rollout(env, A - args.noise * d, mean, std, steps))
 
         scores = np.maximum(r_pos, r_neg)
         order = np.argsort(scores)[-args.top:]
@@ -172,6 +217,9 @@ def main():
     if args.header:
         export_header(args.header, best_A, mean, std)
         print(f"saved {args.header}")
+
+    if pool:
+        pool.shutdown()
 
 
 if __name__ == "__main__":

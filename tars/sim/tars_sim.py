@@ -141,12 +141,16 @@ class TarsSim:
 
     def obs(self, pose=None) -> np.ndarray:
         pos, pitch = pose or self.pose()
+        R = self.data.xmat[self.torso_id].reshape(3, 3)
+        roll = math.atan2(R[2, 1], R[2, 2])      # yaw-invariant roll
         joints = [self.joint(n) for n in JOINT_NAMES]
         vels = [self.joint_vel(n) for n in JOINT_NAMES]
         vel = self.data.qvel[:3]                 # root linear velocity
         pitch_rate = float(self.data.qvel[4])    # root angular velocity about y
+        roll_rate = float(self.data.qvel[3])     # root angular velocity about x
         return np.array(
-            [pos[2] - self.standing_z, pitch, pitch_rate, *joints, *vels, *vel],
+            [pos[2] - self.standing_z, pitch, pitch_rate, roll, roll_rate,
+             *joints, *vels, *vel],
             dtype=np.float32,
         )
 
@@ -249,7 +253,7 @@ class TarsEnv:
         self.task = task
         self.sensor_noise = sensor_noise
         self.randomize = randomize
-        self.obs_dim = 20          # 18 state + sin/cos gait clock
+        self.obs_dim = 22          # 20 state + sin/cos gait clock
         self.act_dim = 6
         self.rng = np.random.default_rng(seed)
         self.noise_rng = np.random.default_rng(0)
@@ -284,9 +288,11 @@ class TarsEnv:
             self.gyro_bias += r.normal(0, 2e-5)          # bias random walk
             base[1] += self.gyro_bias + r.normal(0, 0.01)  # pitch
             base[2] += r.normal(0, 0.05)                   # pitch rate
-            base[3:9] += r.normal(0, 0.005, 6)             # joint positions
-            base[9:15] += r.normal(0, 0.02, 6)             # joint velocities
-            base[15:18] += r.normal(0, 0.02, 3)            # root velocity
+            base[3] += r.normal(0, 0.01)                   # roll
+            base[4] += r.normal(0, 0.05)                   # roll rate
+            base[5:11] += r.normal(0, 0.005, 6)            # joint positions
+            base[11:17] += r.normal(0, 0.02, 6)            # joint velocities
+            base[17:20] += r.normal(0, 0.02, 3)            # root velocity
         phase = 2.0 * np.pi * 1.0 * self.n_steps / CTRL_HZ   # 1 Hz clock
         clock = np.array([np.sin(phase), np.cos(phase)])
         return np.concatenate([base, clock]).astype(np.float32)
@@ -528,7 +534,7 @@ def main():
             plot_trace(trace, args.plot)
         if args.video:
             from visualize import render
-            render(trace, args.video)
+            render(trace, args.video, src_hz=CTRL_HZ)
         if args.plot and "trace" in out:
             plot_trace(out.pop("trace"), args.plot)
         else:

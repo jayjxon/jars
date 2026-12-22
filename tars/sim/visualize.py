@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 
 
-def render(trace: dict, out_path: Path, fps: int = 30, src_hz: int = 200):
+def render(trace: dict, out_path: Path, fps: int = 30, src_hz: int = 50):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt

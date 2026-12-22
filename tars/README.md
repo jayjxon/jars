@@ -109,11 +109,12 @@ Read `docs/PLAN.md` for phases, `docs/BOM.md` for the shopping list, and
 - **Forward/backward only.** No yaw or strafe degree of freedom exists in the
   mechanism, so TARS cannot turn or walk sideways. Target-seeking is available
   in the simulator (`--target`) where position is known, not on the real robot.
-- **Learned gait degrades with realism.** In the optimistic model ARS reached
-  7.6 m in 8 s (0.95 m/s) with 100% survival under initial-state
-  randomization. In the realistic model (1.64 kg, 1.08 Nm servos, 50 Hz
-  control, slew limits, latency) the best clean-environment policy does
-  0.79 m at 0.10 m/s. A lighter 1.25 kg build is the next experiment.
+- **Learned gait degrades with realism.** Optimistic model: 7.6 m in 8 s
+  (0.95 m/s). Realistic model (1.64 kg, 1.08 Nm servos, 50 Hz control, slew
+  limits, latency): **0.79 m at 0.10 m/s**, survived. Variations that did
+  not beat it in single ARS runs: 1.25 kg mass, 2 Nm torque, cylindrical
+  rocker feet (r = 0.08), roll observations. The documented state of the art
+  for this morphology is ~0.1 m/s; speed comes from rolling, not walking.
 - **Scripted gait is a baseline only.** It survives the optimistic model at
   ~2 cm/s and falls quickly under realistic physics; it exists to compare
   against the learned policies.

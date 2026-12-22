@@ -50,11 +50,13 @@ Exit check: a single leg lifts, swings and holds under its own weight.
     under initial-state randomization.
   - Realistic model (1.64 kg, 1.08 Nm, 50 Hz, slew + latency): 0.79 m at
     0.10 m/s in the clean environment.
-  - Variations that did NOT help: 1.25 kg (-24% mass) found no surviving
-    gait; 2.0 Nm (+85% torque) found no surviving gait either. Mass and
-    torque alone are not the bottleneck.
-  - Next: quasi-static gait, or a mechanism rethink informed by other
-    walking TARS replicas.
+  - Variations that did NOT help: 1.25 kg (-24% mass), 2.0 Nm (+85%
+    torque), rocker feet (cylinder r=0.08) and roll observations - each
+    found no surviving gait in a single ARS run. Mass, torque and foot
+    shape alone are not the bottleneck; ARS is noisy, so treat single runs
+    as weak evidence.
+  - Documented state of the art for this morphology is ~0.1 m/s; rolling is
+    the proven speed mode.
 
 Exit check: 10 consecutive steps on carpet without falling.
 
