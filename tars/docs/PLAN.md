@@ -223,11 +223,13 @@ for comparable TARS builds. It is genuine alternating walking (stance foot
 moves 13% of the torso speed, no belly contact, strict fall test identical),
 but a 10%-flight-phase hop, and it needs friction >= nominal.
 
-**Servo realism, replayed** (`forward_ars16_basic`, 20 episodes): baseline
-45% / 0.609 m; speed-torque alone: 100% survive but 0.013 m (it degenerates
-to standing); deadband 1.5 deg: 80% / 0.576 m; backlash 1.5 deg: 75% / 0.569 m;
-armature 0.01: 5% / 0.201 m. Deadband+backlash are safe defaults; speed-torque
-and inertia must be trained against, not switched on afterwards.
+**Servo realism, replayed** - RETRACTED. The first speed-torque implementation
+double-counted the `kv` damping (effective no-load speed ~0.49 rad/s instead
+of 5.9, braking torque where there should be drive), so those numbers were
+invalid. The model is fixed (`b9ed919`) and now matches the MG996R datasheet
+exactly. Corrected re-measurements (20 episodes, 2 Nm, deadband/backlash 1.5
+deg + speed-torque): `ppo_v2_t20` 0% / 0.502 m; `ppo_gsde128_t20` 45% / 1.755
+m / 0.31 m/s. The realistic-servo task is hard, not impossible.
 
 **Surfaces** (TPU 95A; stock effective mu = 1.2 is optimistic vs every real
 surface): ppo_v2_t20 survives 60% on hardwood, 50% carpet, 40% concrete, 25%
