@@ -40,7 +40,7 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0):
                 -1.0, 1.0, (self.env.act_dim,), np.float32)
 
         def reset(self, seed=None, options=None):
-            return self.env.reset(), {}
+            return self.env.reset(randomize=self.env.randomize), {}
 
         def step(self, action):
             obs, reward, done, info = self.env.step(action)
@@ -49,15 +49,21 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0):
     return TarsGym()
 
 
-def evaluate(model, torque_nm=None, seconds=8.0) -> dict:
+def evaluate(model, vec_norm=None, torque_nm=None, seconds=8.0) -> dict:
     """Deterministic run: distance, survival, torque margin and jank."""
     env = TarsEnv(max_steps=int(seconds * CTRL_HZ), torque_nm=torque_nm)
+    obs_rms = vec_norm.obs_rms if vec_norm is not None else None
     obs = env.reset()
     x0 = env.sim.pose()[0][0]
     loads, pitches, jerks = [], [], []
     prev = np.zeros(env.act_dim)
     for _ in range(int(seconds * CTRL_HZ)):
-        action, _ = model.predict(obs, deterministic=True)
+        if obs_rms is not None:
+            x = np.clip((obs - obs_rms.mean) / np.sqrt(obs_rms.var + 1e-8),
+                        -10, 10).astype(np.float32)
+        else:
+            x = obs
+        action, _ = model.predict(x, deterministic=True)
         action = np.asarray(action)
         jerks.append(float(np.abs(action - prev).sum()))
         prev = action
@@ -104,7 +110,7 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--torque", type=float, default=None,
                     help="servo torque in Nm (default: the model's 1.08)")
-    ap.add_argument("--timesteps", type=int, default=200_000)
+    ap.add_argument("--timesteps", type=int, default=1_000_000)
     ap.add_argument("--n-envs", type=int, default=8)
     ap.add_argument("--seconds", type=float, default=8.0)
     ap.add_argument("--sensor-noise", action="store_true")
@@ -114,7 +120,8 @@ def main():
     args = ap.parse_args()
 
     from stable_baselines3 import PPO
-    from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
+    from stable_baselines3.common.vec_env import (DummyVecEnv, SubprocVecEnv,
+                                                 VecNormalize)
 
     def make():
         return make_gym(torque_nm=args.torque,
@@ -123,6 +130,7 @@ def main():
 
     vec = (SubprocVecEnv([make] * args.n_envs) if args.n_envs > 1
            else DummyVecEnv([make]))
+    vec = VecNormalize(vec, norm_obs=True, norm_reward=True, clip_obs=10.0)
 
     model = PPO("MlpPolicy", vec, verbose=1, seed=args.seed,
                 n_steps=1024, batch_size=256, learning_rate=3e-4,
@@ -131,8 +139,9 @@ def main():
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     model.save(str(args.out))
+    vec.save(str(args.out) + ".vecnorm.pkl")
 
-    metrics = evaluate(model, torque_nm=args.torque, seconds=args.seconds)
+    metrics = evaluate(model, vec, torque_nm=args.torque, seconds=args.seconds)
     print(json.dumps(metrics, indent=2))
     args.out.with_suffix(".metrics.json").write_text(json.dumps(metrics, indent=2))
 

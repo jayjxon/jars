@@ -55,6 +55,9 @@ Print: [Delphant print-in-place TARS](https://www.printables.com/model/225002-ta
 | MAX98357A I2S amp | 2 | $7.78 | [B0DPJRLMDJ](https://www.amazon.com/dp/B0DPJRLMDJ) | Gain set by the SD-pin resistor |
 | 40 mm 4 ohm 3 W speaker | 2 | $9.28 | [B01LN8ONG4](https://www.amazon.com/dp/B01LN8ONG4) | Needs a sealed chamber |
 | MPU6050 GY-521 | 1 | $6.99 | [B01DK83ZYQ](https://www.amazon.com/dp/B01DK83ZYQ) | **End-of-life and heavily cloned** - verify WHO_AM_I=0x68; 3.3 V logic. MPU6500/ICM-20948 are safer |
+| AS5600 magnetic encoder | 6 | $9.99/5-pack | [search](https://www.amazon.com/s?k=as5600+magnetic+encoder) | 12-bit absolute joint feedback - the cheap encoder option |
+| TCA9548A I2C mux | 1 | $5.99/2 | [search](https://www.amazon.com/s?k=tca9548a+i2c+multiplexer) | All AS5600s share address 0x36 |
+| INA226 current sensor | 1 | $9.88/2 | [search](https://www.amazon.com/s?k=ina226+current+sensor) | Servo-rail load / stall detection |
 | 0.96" OLED SSD1306 | 3 | $9.99 | [B0D2RMQQHR](https://www.amazon.com/dp/B0D2RMQQHR) | 0x3C or 0x3D, 128x64 or 128x32 - check before printing the mount |
 
 ### Materials
@@ -102,6 +105,7 @@ Print: [Delphant print-in-place TARS](https://www.printables.com/model/225002-ta
 - **MG996R torque is often overstated by sellers.** TowerPro spec: 11 kg·cm @ 6 V, not the 13-15 kg·cm seen on marketplace listings. Plan the gait around ~1 Nm.
 - **Servo current is the power budget's weak point:** 6 servos × 1.4-2.5 A stall. The 6 A-continuous UBEC is marginal; stagger moves and keep the 1000 uF on the rail.
 - **MPU6050 is EOL and frequently faked.** Verify WHO_AM_I; consider MPU6500 or ICM-20948.
+- **Cheap encoder stack (~$20-25, +20 g):** 6x AS5600 + TCA9548A mux on the existing I2C bus gives 12-bit absolute joint feedback (backlash and compliance measurement); an INA226 on the servo rail gives stall detection. Far cheaper than ST3215 bus servos (~$100-130).
 - **ESP32-S3 N16R8:** octal PSRAM occupies GPIO35-37 - don't use those pins for I2S.
 - **Pi 5 + plain buck:** no USB-C PD negotiation means 5 V/3 A. A Zero 2 W is happy on any 5 V/2.5 A source.
 - **608ZZ is metal-shielded;** 608-2RS survives dust better.

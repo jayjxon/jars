@@ -132,6 +132,7 @@ quiet otherwise.
 - **Duty-cycle the brain.** A Pi 5 has no phone-like sleep and idles at
   ~2.7 W; power-gate it behind a MOSFET and keep the wake word on the ESP32
   for ~100 h standby instead of ~9 h. Detach idle servos (done in firmware).
+- **Ankles: passive first.** A rubber-hemisphere / TPU-flexure ankle costs ~$1-30 and 12-30 g and adds passive roll compliance; a powered pitch ankle needs MG996R-class torque (a micro servo cannot carry the body moment) and 60 g at the foot adds ~45% swing inertia. Adopt a powered ankle only if sim shows it beats the passive one across terrain seeds.
 - **Cloud AI first.** Gemini beats a local 1.5B model on quality, so all
   heavy inference stays off the robot.
 - **Pi Zero 2 W is the default brain.** It streams Gemini, runs wake

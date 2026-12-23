@@ -48,7 +48,9 @@ def _init_worker(cfg):
     _WORKER_ENV = TarsEnv(max_steps=cfg["steps"], task=cfg["task"],
                          sensor_noise=cfg["sensor_noise"],
                          randomize=cfg["randomize"], mass_kg=cfg["mass"],
-                         torque_nm=cfg["torque"], seed=os.getpid() % 100000)
+                         torque_nm=cfg["torque"], reward_preset=cfg["reward"],
+                         obs_feedback=cfg["obs_feedback"],
+                         obs_features=cfg["obs"], seed=os.getpid() % 100000)
 
 
 def _worker_rollout(job):
@@ -148,6 +150,14 @@ def main():
                     help="parallel rollout processes (1 = sequential)")
     ap.add_argument("--policy-bins", type=int, default=1,
                     help="phase-indexed policy: one linear map per gait-phase bin")
+    ap.add_argument("--reward", choices=["v1", "v2"], default="v1",
+                    help="v2 = lower forward weight, bigger alive/fall terms, smoothness penalty")
+    ap.add_argument("--no-feedback", action="store_true",
+                    help="observations use commanded angles only (test encoder value)")
+    ap.add_argument("--init", type=Path, default=None,
+                    help="warm-start A from a previous policy JSON")
+    ap.add_argument("--obs", choices=["basic", "roll", "full"], default="full",
+                    help="observation set: basic=state only, roll adds it, full adds contacts")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, default=HERE / "policies" / "forward_ars.json")
     ap.add_argument("--header", type=Path, default=None,
@@ -159,17 +169,28 @@ def main():
     env = TarsEnv(max_steps=steps, task=args.task,
                   sensor_noise=args.sensor_noise,
                   randomize=not args.no_randomize,
-                  mass_kg=args.mass, torque_nm=args.torque)
+                  mass_kg=args.mass, torque_nm=args.torque,
+                  reward_preset=args.reward,
+                  obs_features=args.obs,
+                  obs_feedback="commanded" if args.no_feedback else "measured")
     unit = "deg" if args.task == "turn" else "m"
 
     mean, std = obs_stats(env, episodes=4, steps=steps, rng=rng)
     bins = max(1, args.policy_bins)
     A = np.zeros((env.act_dim * bins, env.obs_dim))
+    if args.init:
+        prev = json.loads(Path(args.init).read_text())
+        A_prev = np.array(prev["A"])
+        rows = min(A.shape[0], A_prev.shape[0])
+        cols = min(A.shape[1], A_prev.shape[1])
+        A[:rows, :cols] = A_prev[:rows, :cols]
+        print(f"warm start from {args.init} ({rows}x{cols})", flush=True)
     best_A, best_key = A.copy(), (-1.0, -1e9)   # (survival rate, distance)
 
     cfg = {"steps": steps, "task": args.task, "sensor_noise": args.sensor_noise,
            "randomize": not args.no_randomize, "mass": args.mass,
-           "torque": args.torque}
+           "torque": args.torque, "reward": args.reward, "obs": args.obs,
+           "obs_feedback": "commanded" if args.no_feedback else "measured"}
     pool = (ProcessPoolExecutor(max_workers=args.workers,
                                 initializer=_init_worker, initargs=(cfg,))
             if args.workers > 1 else None)
@@ -220,6 +241,7 @@ def main():
         "task": args.task,
         "sensor_noise": args.sensor_noise,
         "policy_bins": bins,
+        "obs_features": args.obs,
         "A": best_A.tolist(), "mean": mean.tolist(), "std": std.tolist(),
         "eval_distance_m": dist, "eval_speed_m_s": speed, "eval_survived": surv,
     }, indent=2))

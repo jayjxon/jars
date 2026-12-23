@@ -17,8 +17,11 @@
 
     <body name="torso" pos="0 0 0.228">
       <joint name="root" type="free" damping="0" armature="0" frictionloss="0"/>
-      <geom name="torso" type="box" size="0.05 0.03 0.10" mass="1.0"
+      <geom name="torso" type="box" size="0.05 0.03 0.10" mass="0.65"
             rgba="0.85 0.85 0.80 1"/>
+      <!-- battery mounted low: the cheapest centre-of-mass change -->
+      <geom name="battery" type="box" size="0.035 0.02 0.025" pos="0 0 -0.07"
+            mass="0.35" rgba="0.25 0.35 0.55 1"/>
 
       <body name="leg_l" pos="0 0.07 0">
         <joint name="lift_l" type="slide" axis="0 0 1" range="-0.025 0.025" damping="1"/>

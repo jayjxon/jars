@@ -36,11 +36,14 @@ _MODEL_CACHE: dict = {}
 
 
 def _load_model(xml: Path, wide: bool, mass_kg: float | None = None,
-                torque_nm: float | None = None) -> mujoco.MjModel:
-    """Compile each (xml, wide, mass, torque) combination once."""
-    key = (str(xml), wide, mass_kg, torque_nm)
+                torque_nm: float | None = None,
+                timestep: float | None = None) -> mujoco.MjModel:
+    """Compile each (xml, wide, mass, torque, timestep) combination once."""
+    key = (str(xml), wide, mass_kg, torque_nm, timestep)
     if key not in _MODEL_CACHE:
         model = mujoco.MjModel.from_xml_path(str(xml))
+        if timestep:
+            model.opt.timestep = timestep
         if wide:  # v2 joint: let the legs rotate like the movie segments
             for n in ("swing_l", "swing_r"):
                 model.jnt_range[model.joint(n).id] = [-2.9, 2.9]
@@ -60,8 +63,9 @@ class TarsSim:
     """Thin wrapper around a MuJoCo model of mini TARS."""
 
     def __init__(self, xml: Path = XML, wide: bool = False,
-                 mass_kg: float | None = None, torque_nm: float | None = None):
-        self.model = _load_model(xml, wide, mass_kg, torque_nm)
+                 mass_kg: float | None = None, torque_nm: float | None = None,
+                 timestep: float | None = None):
+        self.model = _load_model(xml, wide, mass_kg, torque_nm, timestep)
         self.data = mujoco.MjData(self.model)
         self.wide = wide
         self.torso_id = self.model.body("torso").id
@@ -276,14 +280,23 @@ class TarsEnv:
 
     def __init__(self, max_steps: int = 2000, seed: int = 0, task: str = "walk",
                  sensor_noise: bool = False, randomize: bool = True,
-                 mass_kg: float | None = None, torque_nm: float | None = None):
+                 mass_kg: float | None = None, torque_nm: float | None = None,
+                 reward_preset: str = "v1", obs_feedback: str = "measured",
+                 obs_features: str = "full"):
         self.sim = TarsSim(mass_kg=mass_kg, torque_nm=torque_nm)
         self.max_steps = max_steps
         self.n_steps = 0
         self.task = task
         self.sensor_noise = sensor_noise
         self.randomize = randomize
-        self.obs_dim = 24          # 20 state + 2 foot contacts + sin/cos clock
+        self.reward_preset = reward_preset
+        self.obs_feedback = obs_feedback
+        self.obs_features = obs_features
+        self._last_action = np.zeros(6)
+        self._last_ctrl = np.zeros(6)
+        roll = 2 if obs_features in ("roll", "full") else 0
+        contact = 2 if obs_features == "full" else 0
+        self.obs_dim = 20 + roll + contact   # state + optional + clock
         self.act_dim = 6
         self.rng = np.random.default_rng(seed)
         self.noise_rng = np.random.default_rng(0)
@@ -323,11 +336,20 @@ class TarsEnv:
             base[5:11] += r.normal(0, 0.005, 6)            # joint positions
             base[11:17] += r.normal(0, 0.02, 6)            # joint velocities
             base[17:20] += r.normal(0, 0.02, 3)            # root velocity
-        cl, cr = self.sim.contacts()
-        contact = np.array([float(cl), float(cr)])
+        if self.obs_feedback == "commanded":
+            # no encoders: the policy only knows what it asked for
+            base[5:11] = self._last_ctrl
+            base[11:20] = 0.0
+        if self.obs_features not in ("roll", "full"):
+            base = np.delete(base, [3, 4])   # drop roll, roll rate
         phase = 2.0 * np.pi * 1.0 * self.n_steps / CTRL_HZ   # 1 Hz clock
         clock = np.array([np.sin(phase), np.cos(phase)])
-        return np.concatenate([base, contact, clock]).astype(np.float32)
+        parts = [base]
+        if self.obs_features == "full":
+            cl, cr = self.sim.contacts()
+            parts.append(np.array([float(cl), float(cr)]))
+        parts.append(clock)
+        return np.concatenate(parts).astype(np.float32)
 
     def step(self, action: np.ndarray):
         a = np.clip(np.asarray(action, dtype=float), -1.0, 1.0)
@@ -340,11 +362,18 @@ class TarsEnv:
         yaw0 = self.sim.yaw()
         self.sim.step(ctrl)
         self.n_steps += 1
+        self._last_ctrl = np.asarray(ctrl, dtype=float)
 
         pose = self.sim.pose()
         pos, pitch = pose
         cl, cr = self.sim.contacts()
         support = 0.25 if (cl and cr) else 0.0   # reward double support
+        if self.reward_preset == "v2":
+            fwd_w, alive, fall_pen, smooth_w = 1000.0, 0.5, 150.0, 0.02
+        else:
+            fwd_w, alive, fall_pen, smooth_w = 2000.0, 0.1, 50.0, 0.0
+        jerk = float(np.abs(a - self._last_action).sum()) if smooth_w else 0.0
+        self._last_action = a.copy()
         if self.task == "turn":
             dyaw = math.atan2(math.sin(self.sim.yaw() - yaw0),
                               math.cos(self.sim.yaw() - yaw0))
@@ -353,20 +382,20 @@ class TarsEnv:
                 - 1.0 * abs(pitch)
                 - 2.0 * abs(pos[2] - self.sim.standing_z)
                 - 0.001 * self.sim.power()
-                + 0.1 + support
+                + alive + support - smooth_w * jerk
             )
         else:
             dx = pos[0] - x0
             reward = (
-                2000.0 * dx
+                fwd_w * dx
                 - 1.0 * abs(pitch)
                 - 2.0 * abs(pos[2] - self.sim.standing_z)
                 - 0.001 * self.sim.power()
-                + 0.1 + support
+                + alive + support - smooth_w * jerk
             )
         fell = self.sim.fallen(pose)
         if fell:
-            reward -= 50.0     # falling is not a locomotion strategy
+            reward -= fall_pen     # falling is not a locomotion strategy
         done = fell or self.n_steps >= self.max_steps
         info = {"x": float(pos[0]), "z": float(pos[2]), "pitch": float(pitch)}
         return self.obs(pose), float(reward), done, info
@@ -387,6 +416,119 @@ def run_rl_check(steps: int = 500, seed: int = 0) -> dict:
             "act_dim": env.act_dim, "last_info": info}
 
 
+# ------------------------------------------------------------------ catch FSM
+class CatchController:
+    """Contact-triggered alternating gait: shift, lift, swing, catch, settle.
+
+    Unlike the sinusoid, every transition is triggered by what the feet feel,
+    which is how the replicas that actually walk sequence their steps.
+    """
+
+    def __init__(self, roll: float = 0.35, lift: float = 0.02,
+                 swing: float = 0.25, settle_s: float = 0.2,
+                 lift_s: float = 0.3, swing_s: float = 0.5,
+                 lower_s: float = 0.3, pitch_gain: float = 0.6):
+        self.roll, self.lift, self.swing = roll, lift, swing
+        self.settle_s = settle_s
+        self.lift_s, self.swing_s, self.lower_s = lift_s, swing_s, lower_s
+        self.pitch_gain = pitch_gain
+        self.state = "shift"
+        self.t = 0.0
+        self.stance = "L"
+        self.steps = 0
+        self.tgt = {"lift_l": 0.0, "lift_r": 0.0, "swing_l": 0.0,
+                    "swing_r": 0.0, "roll_l": 0.0, "roll_r": 0.0}
+
+    def _go(self, state: str):
+        self.state, self.t = state, 0.0
+
+    def __call__(self, sim, dt: float) -> tuple:
+        self.t += dt
+        cl, cr = sim.contacts()
+        stance_down = cr if self.stance == "R" else cl
+        swing_down = cl if self.stance == "R" else cr
+        sgn = 1.0 if self.stance == "L" else -1.0
+
+        if self.state == "shift":
+            # move the torso over the stance foot
+            self.tgt["roll_l"] = -sgn * self.roll
+            self.tgt["roll_r"] = -sgn * self.roll
+            if not swing_down or self.t > 1.5:
+                self._go("lift")
+        elif self.state == "lift":
+            self.tgt["lift_l" if self.stance == "R" else "lift_r"] = self.lift
+            if self.t > self.lift_s:
+                self._go("swing")
+        elif self.state == "swing":
+            # swing leg forward; add a catch term when the torso pitches
+            _, pitch = sim.pose()
+            catch = self.pitch_gain * pitch
+            if self.stance == "L":
+                self.tgt["swing_r"] = self.swing + catch
+                self.tgt["swing_l"] = -self.swing + catch
+            else:
+                self.tgt["swing_l"] = self.swing + catch
+                self.tgt["swing_r"] = -self.swing + catch
+            if self.t > self.swing_s:
+                self._go("lower")
+        elif self.state == "lower":
+            self.tgt["lift_l" if self.stance == "R" else "lift_r"] = 0.0
+            if self.t > self.lower_s:
+                self._go("settle")
+        elif self.state == "settle":
+            if self.t > self.settle_s:
+                self.stance = "R" if self.stance == "L" else "L"
+                self.steps += 1
+                self._go("shift")
+
+        return (self.tgt["lift_l"], self.tgt["lift_r"],
+                self.tgt["swing_l"], self.tgt["swing_r"],
+                self.tgt["roll_l"], self.tgt["roll_r"])
+
+
+def run_catch(duration: float = 12.0) -> dict:
+    sim = TarsSim()
+    sim.reset()
+    ctl = CatchController()
+    x0 = sim.pose()[0][0]
+    cl_, cr_, loads = [], [], []
+    for_plot = {"x": [], "z": [], "pitch": [], "sl": [], "sr": [],
+                "ll": [], "lr": [], "rl": [], "rr": []}
+    n = int(duration * CTRL_HZ)
+    fell_at = None
+    for k in range(n):
+        sim.step(ctl(sim, sim.dt_ctrl))
+        pos, pitch = sim.pose()
+        for_plot["x"].append(pos[0] - x0)
+        for_plot["z"].append(pos[2])
+        for_plot["pitch"].append(pitch)
+        for_plot["sl"].append(sim.joint("swing_l"))
+        for_plot["sr"].append(sim.joint("swing_r"))
+        for_plot["ll"].append(sim.joint("lift_l"))
+        for_plot["lr"].append(sim.joint("lift_r"))
+        for_plot["rl"].append(sim.joint("roll_l"))
+        for_plot["rr"].append(sim.joint("roll_r"))
+        cl, cr = sim.contacts()
+        cl_.append(cl)
+        cr_.append(cr)
+        loads.append(sim.servo_load())
+        if sim.fallen():
+            fell_at = k * sim.dt_ctrl
+            break
+    load_arr = np.asarray(loads) if loads else np.zeros(1)
+    return {
+        "duration_s": round(len(loads) * sim.dt_ctrl, 2),
+        "distance_m": round(for_plot["x"][-1] if for_plot["x"] else 0.0, 3),
+        "steps_completed": ctl.steps,
+        "fell_at_s": None if fell_at is None else round(fell_at, 2),
+        "survived": fell_at is None,
+        "max_servo_load": round(float(load_arr.max()), 2),
+        "double_support_pct": round(float((np.asarray(cl_) & np.asarray(cr_)).mean() * 100)
+                                    if cl_ else 0.0, 1),
+        "trace": for_plot,
+    }
+
+
 # ---------------------------------------------------------------- policy
 def run_policy(policy_path: Path, duration: float = 10.0) -> dict:
     """Replay a policy trained by train_policy.py or ppo_train.py."""
@@ -394,7 +536,8 @@ def run_policy(policy_path: Path, duration: float = 10.0) -> dict:
     task = data.get("task", "walk")
 
     env = TarsEnv(max_steps=int(duration * CTRL_HZ), task=task,
-                  sensor_noise=data.get("sensor_noise", False))
+                  sensor_noise=data.get("sensor_noise", False),
+                  obs_features=data.get("obs_features", "full"))
 
     mlp = None
     if data.get("kind") == "mlp":
@@ -581,6 +724,8 @@ def main():
                     help="play a trained policy JSON (see train_policy.py)")
     ap.add_argument("--video", type=Path, default=None,
                     help="render the run to an mp4 (see visualize.py)")
+    ap.add_argument("--catch", action="store_true",
+                    help="run the contact-triggered catch gait")
     ap.add_argument("--json", action="store_true", help="machine-readable metrics")
     ap.add_argument("--plot", type=Path, help="save x/z/pitch plot to this file")
     ap.add_argument("--rl-check", action="store_true", help="run the RL env with random actions")
@@ -590,6 +735,8 @@ def main():
         out = run_rl_check(seed=args.seed)
     elif args.capabilities:
         out = run_capabilities(wide=args.wide)
+    elif args.catch:
+        out = run_catch(args.duration)
     elif args.policy:
         out = run_policy(args.policy, args.duration)
     else:
