@@ -116,8 +116,9 @@ python tars/brain/tars_tools.py personality
 
 Gemini can also change them itself through the `set_personality` tool when the
 crew asks. The prompt bans AI-assistant boilerplate and keeps TARS's deadpan
-voice. 11 unit tests pass:
-`python -m unittest discover -s tars/brain -p 'test_*.py'`.
+voice. 77 unit tests pass without a key or hardware:
+`python -m unittest discover -s tars/brain -p 'test_*.py'`. See
+`docs/TESTING.md` for what is automated and the manual protocol.
 
 ## Design in one paragraph
 
