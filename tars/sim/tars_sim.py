@@ -37,9 +37,10 @@ _MODEL_CACHE: dict = {}
 
 def _load_model(xml: Path, wide: bool, mass_kg: float | None = None,
                 torque_nm: float | None = None,
-                timestep: float | None = None) -> mujoco.MjModel:
+                timestep: float | None = None,
+                roll_torque_nm: float | None = None) -> mujoco.MjModel:
     """Compile each (xml, wide, mass, torque, timestep) combination once."""
-    key = (str(xml), wide, mass_kg, torque_nm, timestep)
+    key = (str(xml), wide, mass_kg, torque_nm, timestep, roll_torque_nm)
     if key not in _MODEL_CACHE:
         model = mujoco.MjModel.from_xml_path(str(xml))
         if timestep:
@@ -55,6 +56,10 @@ def _load_model(xml: Path, wide: bool, mass_kg: float | None = None,
             model.body_inertia[1:] *= scale
         if torque_nm:  # stronger servos: swing + hip roll torque limit
             model.actuator_forcerange[2:, :] = [-torque_nm, torque_nm]
+        if roll_torque_nm:  # upgrade only the two hip-roll servos
+            for n in ("roll_l", "roll_r"):
+                model.actuator_forcerange[model.actuator(n).id] = \
+                    [-roll_torque_nm, roll_torque_nm]
         _MODEL_CACHE[key] = model
     return _MODEL_CACHE[key]
 
@@ -64,8 +69,10 @@ class TarsSim:
 
     def __init__(self, xml: Path = XML, wide: bool = False,
                  mass_kg: float | None = None, torque_nm: float | None = None,
-                 timestep: float | None = None):
-        self.model = _load_model(xml, wide, mass_kg, torque_nm, timestep)
+                 timestep: float | None = None,
+                 roll_torque_nm: float | None = None):
+        self.model = _load_model(xml, wide, mass_kg, torque_nm, timestep,
+                                 roll_torque_nm)
         self.data = mujoco.MjData(self.model)
         self.wide = wide
         self.torso_id = self.model.body("torso").id
@@ -285,8 +292,10 @@ class TarsEnv:
                  sensor_noise: bool = False, randomize: bool = True,
                  mass_kg: float | None = None, torque_nm: float | None = None,
                  reward_preset: str = "v1", obs_feedback: str = "measured",
-                 obs_features: str = "full"):
-        self.sim = TarsSim(mass_kg=mass_kg, torque_nm=torque_nm)
+                 obs_features: str = "full",
+                 roll_torque_nm: float | None = None):
+        self.sim = TarsSim(mass_kg=mass_kg, torque_nm=torque_nm,
+                           roll_torque_nm=roll_torque_nm)
         self.max_steps = max_steps
         self.n_steps = 0
         self.task = task
@@ -533,14 +542,21 @@ def run_catch(duration: float = 12.0) -> dict:
 
 
 # ---------------------------------------------------------------- policy
-def run_policy(policy_path: Path, duration: float = 10.0) -> dict:
-    """Replay a policy trained by train_policy.py or ppo_train.py."""
+def run_policy(policy_path: Path, duration: float = 10.0,
+               mass_kg: float | None = None,
+               torque_nm: float | None = None) -> dict:
+    """Replay a policy trained by train_policy.py or ppo_train.py.
+
+    mass_kg / torque_nm must match the values the policy was trained with
+    (e.g. a policy trained on a 2 Nm model fails on the stock 1.08 Nm one).
+    """
     data = json.loads(Path(policy_path).read_text())
     task = data.get("task", "walk")
 
     env = TarsEnv(max_steps=int(duration * CTRL_HZ), task=task,
                   sensor_noise=data.get("sensor_noise", False),
-                  obs_features=data.get("obs_features", "full"))
+                  obs_features=data.get("obs_features", "full"),
+                  mass_kg=mass_kg, torque_nm=torque_nm)
 
     mlp = None
     if data.get("kind") == "mlp":
@@ -721,6 +737,10 @@ def main():
     ap.add_argument("--capabilities", action="store_true",
                     help="run the wide-joint capability battery")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--mass", type=float, default=None,
+                    help="override total mass in kg (match the training run)")
+    ap.add_argument("--torque", type=float, default=None,
+                    help="override servo torque limit in Nm (match the training run)")
     ap.add_argument("--target", type=float, default=None,
                     help="walk this far forward, then stop (closed loop in sim)")
     ap.add_argument("--policy", type=Path, default=None,
@@ -741,7 +761,8 @@ def main():
     elif args.catch:
         out = run_catch(args.duration)
     elif args.policy:
-        out = run_policy(args.policy, args.duration)
+        out = run_policy(args.policy, args.duration,
+                         mass_kg=args.mass, torque_nm=args.torque)
     else:
         out = run_scripted(args.duration, args.freq, args.amp, args.lift,
                            args.balance, args.seed, wide=args.wide,

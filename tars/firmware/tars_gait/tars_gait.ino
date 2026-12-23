@@ -18,6 +18,15 @@
  *   ROLL <rl> <rr>       hip roll in degrees: left -8..28.6, right -28.6..8
  *   FREQ <hz>            gait frequency, 0.3..2.0
  *   FLOURISH <name>      idle gesture: shimmy|wave|tap|salute|lean|stretch|off
+ *   POLICY [START|STOP]  run the compiled policy (policy.h), or stop it
+ *   OBS                  dump the policy observation vector
+ *   ENC                  dump encoder angles, backlash and stuck flags
+ *   TILT                 print IMU pitch/roll
+ *
+ * Optional hardware
+ *   AS5600 joint encoders behind a TCA9548A mux (channels 0-5), enabled with
+ *   TARS_ENCODERS=1. A policy in policy.h is generated from a trained JSON by
+ *   tars/firmware/tools/gen_policy_header.py.
  *
  * Libraries: Adafruit PWM Servo Driver Library
  */
@@ -25,6 +34,21 @@
 #include <Wire.h>
 #include <Adafruit_PWMServoDriver.h>
 #include <math.h>
+
+// Policy: policy.h is generated per trained policy and gitignored, so the
+// firmware must also build without it (POLICY then answers NONE).
+#if __has_include("policy.h")
+#include "policy.h"
+#include "policy_runtime.h"
+#define TARS_HAS_POLICY 1
+#else
+#define TARS_HAS_POLICY 0
+#endif
+
+// AS5600 joint encoders through a TCA9548A mux: 1 when fitted.
+#ifndef TARS_ENCODERS
+#define TARS_ENCODERS 0
+#endif
 
 Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver(0x40);
 
@@ -54,6 +78,7 @@ constexpr float ROLL_LIMIT_IN_DEG = 8.0;
 constexpr float ROLL_LIMIT_OUT_DEG = 28.6;
 
 bool walking = false;
+bool policyActive = false;
 bool reverseDir = false;
 float freq = 1.1;
 float ampDeg = 17.0;
@@ -99,6 +124,7 @@ String rxLine;
 constexpr uint8_t MPU_ADDR = 0x68;
 bool imuOk = false;
 float tiltPitch = 0, tiltRoll = 0;
+float gyroPitchDps = 0, gyroRollDps = 0;  // last gyro rates, deg/s
 unsigned long lastImuUs = 0;
 
 void mpuWrite(uint8_t reg, uint8_t value) {
@@ -160,15 +186,18 @@ void imuTick() {
   // Axis mapping depends on how the IMU is mounted - swap gx/gy here if needed.
   float pitchRate = GYRO_PITCH_SIGN * gy / 131.0f;   // deg/s
   float rollRate = GYRO_ROLL_SIGN * gx / 131.0f;
+  gyroPitchDps = pitchRate;
+  gyroRollDps = rollRate;
 
   tiltPitch = 0.98f * (tiltPitch + pitchRate * dt) + 0.02f * accPitch;
   tiltRoll = 0.98f * (tiltRoll + rollRate * dt) + 0.02f * accRoll;
 }
 
 void fallCheck() {
-  if (!imuOk || !walking) return;
+  if (!imuOk || !(walking || policyActive)) return;
   if (fabs(tiltPitch) > 30.0f || fabs(tiltRoll) > 30.0f) {
     walking = false;
+    policyActive = false;
     gesture = -1;
     manSwingL = manSwingR = 0;
     manLift = 0;
@@ -176,6 +205,174 @@ void fallCheck() {
     Serial.println("FALL STOP");
   }
 }
+
+// ------------------------------------------------------------- encoders
+// Optional AS5600 magnetic encoders behind a TCA9548A I2C mux. Every AS5600
+// answers at 0x36, so mux channel i selects joint i (0-5 = lift L/R, swing
+// L/R, roll L/R - the simulator's joint order). The mux is transparent for
+// the PCA9685 and MPU6050, which sit on the root bus.
+
+// Encoder state; stays empty when the hardware is not compiled in.
+bool encOk[6] = {false, false, false, false, false, false};
+float encAngle[6] = {0, 0, 0, 0, 0, 0};  // calibrated, firmware units
+
+// Joint order everywhere: lift L/R (mm), swing L/R (deg), roll L/R (deg).
+void commandedJoints(float out[6]) {
+  out[0] = curLiftL;
+  out[1] = curLiftR;
+  out[2] = curSwingL;
+  out[3] = curSwingR;
+  out[4] = curRollL;
+  out[5] = curRollR;
+}
+
+// Best estimate of the real joint angles: encoders when fitted, else command.
+void measuredJoints(float out[6]) {
+  commandedJoints(out);
+#if TARS_ENCODERS
+  for (int i = 0; i < 6; i++) {
+    if (encOk[i]) out[i] = encAngle[i];
+  }
+#endif
+}
+
+#if TARS_ENCODERS
+constexpr uint8_t MUX_ADDR = 0x70;
+constexpr uint8_t AS5600_ADDR = 0x36;
+constexpr uint8_t AS5600_STATUS = 0x0B;  // bit 5 (MD) = magnet detected
+constexpr uint8_t ENC_MUX_CH[6] = {0, 1, 2, 3, 4, 5};
+
+// Bench calibration per joint: encoder angle at neutral, direction, and
+// firmware units (mm for lift, degrees for swing/roll) per encoder degree.
+constexpr float ENC_ZERO_DEG[6] = {0, 0, 0, 0, 0, 0};
+constexpr float ENC_SIGN[6] = {1, 1, 1, 1, 1, 1};
+constexpr float ENC_SCALE[6] = {1, 1, 1, 1, 1, 1};
+
+bool muxSelect(uint8_t ch) {
+  Wire.beginTransmission(MUX_ADDR);
+  Wire.write((uint8_t)(1 << ch));
+  return Wire.endTransmission() == 0;
+}
+
+// 12-bit angle, or -1 when the mux or the magnet is missing.
+int as5600Raw(uint8_t ch) {
+  if (!muxSelect(ch)) return -1;
+  Wire.beginTransmission(AS5600_ADDR);
+  Wire.write(AS5600_STATUS);
+  if (Wire.endTransmission(false) != 0) return -1;
+  if (Wire.requestFrom((uint8_t)AS5600_ADDR, (uint8_t)5) != 5) return -1;
+  uint8_t status = Wire.read();
+  Wire.read();  // raw angle H
+  Wire.read();  // raw angle L
+  uint8_t hi = Wire.read();
+  uint8_t lo = Wire.read();
+  if (!(status & 0x20)) return -1;
+  return ((int)(hi & 0x0F) << 8) | lo;
+}
+
+void encoderInit() {
+  int found = 0;
+  for (int i = 0; i < 6; i++) {
+    encOk[i] = as5600Raw(ENC_MUX_CH[i]) >= 0;
+    if (encOk[i]) found++;
+  }
+  Serial.print("encoders ");
+  Serial.print(found);
+  Serial.println("/6");
+}
+
+void encoderTick() {
+  for (int i = 0; i < 6; i++) {
+    int raw = as5600Raw(ENC_MUX_CH[i]);
+    if (raw < 0) {
+      encOk[i] = false;
+      continue;
+    }
+    encOk[i] = true;
+    float deg = raw * 360.0f / 4096.0f;
+    encAngle[i] = (deg - ENC_ZERO_DEG[i]) * ENC_SIGN[i] * ENC_SCALE[i];
+  }
+}
+
+// Stiction / backlash tracking against the commanded angle.
+struct JointCheck {
+  float cmdPrev, measPrev;
+  float cmdDir;
+  float measAtReversal, travel;
+  float backlash, maxBacklash;
+  unsigned int stuckTicks;
+  bool waiting, stuck;
+};
+JointCheck checks[6];
+
+constexpr float CHECK_CMD_EPS = 0.01f;          // command movement per tick
+constexpr float CHECK_MOVE_EPS = 0.05f;         // measured movement
+constexpr unsigned int CHECK_STUCK_TICKS = 25;  // 0.5 s at 50 Hz
+
+void jointCheckTick() {
+  float cmd[6], meas[6];
+  commandedJoints(cmd);
+  measuredJoints(meas);
+  for (int i = 0; i < 6; i++) {
+    JointCheck &c = checks[i];
+    float d = cmd[i] - c.cmdPrev;
+    c.cmdPrev = cmd[i];
+    float ad = fabs(d);
+    if (!encOk[i]) {
+      c.waiting = false;
+      c.stuck = false;
+      c.stuckTicks = 0;
+      c.measPrev = meas[i];
+      continue;
+    }
+    if (ad > CHECK_CMD_EPS) {
+      float dir = d > 0 ? 1.0f : -1.0f;
+      if (dir != c.cmdDir) {  // reversal: start measuring lost motion
+        c.cmdDir = dir;
+        c.measAtReversal = meas[i];
+        c.travel = 0;
+        c.waiting = true;
+      }
+      if (c.waiting) {
+        c.travel += ad;
+        if (fabs(meas[i] - c.measAtReversal) > CHECK_MOVE_EPS) {
+          if (c.travel > c.maxBacklash) c.maxBacklash = c.travel;
+          c.waiting = false;
+          c.backlash = 0;
+        } else {
+          c.backlash = c.travel;  // still taking up slack
+        }
+      }
+    }
+    bool measMoving = fabs(meas[i] - c.measPrev) > CHECK_MOVE_EPS * 0.5f;
+    c.measPrev = meas[i];
+    if (ad > CHECK_CMD_EPS && !measMoving) c.stuckTicks++;
+    else c.stuckTicks = 0;
+    c.stuck = c.stuckTicks > CHECK_STUCK_TICKS;
+  }
+}
+
+void reportEncoders() {
+  float cmd[6], meas[6];
+  commandedJoints(cmd);
+  measuredJoints(meas);
+  Serial.println("ENC i ok cmd meas err maxBacklash stuck");
+  for (int i = 0; i < 6; i++) {
+    Serial.print("ENC ");
+    Serial.print(i);
+    Serial.print(encOk[i] ? " 1 " : " 0 ");
+    Serial.print(cmd[i], 1);
+    Serial.print(" ");
+    Serial.print(meas[i], 1);
+    Serial.print(" ");
+    Serial.print(cmd[i] - meas[i], 1);
+    Serial.print(" ");
+    Serial.print(checks[i].maxBacklash, 1);
+    Serial.print(" ");
+    Serial.println(checks[i].stuck ? 1 : 0);
+  }
+}
+#endif  // TARS_ENCODERS
 
 void writeServos() {
   int liftL = LIFT_NEUTRAL + (int)(curLiftL / LIFT_LIMIT_MM * (LIFT_MAX - LIFT_NEUTRAL));
@@ -203,6 +400,67 @@ float approach(float current, float target, float maxStep) {
   return max(target, current - maxStep);
 }
 
+// --------------------------------------------------------------- policy
+#if TARS_HAS_POLICY
+float policyObs[POLICY_OBS];
+float policyAction[POLICY_ACT];
+float policyClock = 0;  // 1 Hz gait clock, radians, like the simulator
+
+// ------------------------------------------------------- observation
+// One vector per 20 ms tick, same layout as TarsEnv.obs() in tars/sim.
+//
+// Channels the hardware CAN measure:
+//   pitch / pitch rate / roll / roll rate - MPU6050 + complementary filter
+//   six joint positions                  - AS5600 encoders when TARS_ENCODERS,
+//                                          otherwise the commanded angles
+//   gait clock (sin, cos)                - tick counter, 1 Hz like the sim
+//
+// Zero-filled because nothing on the robot measures them:
+//   torso height error, six joint velocities, root linear velocity,
+//   foot contacts (no foot switches fitted).
+void build_observation(float *obs) {
+  PolicyInputs in;
+  in.pitchRad = tiltPitch * DEG_TO_RAD;
+  in.pitchRateRad = gyroPitchDps * DEG_TO_RAD;
+  in.rollRad = tiltRoll * DEG_TO_RAD;
+  in.rollRateRad = gyroRollDps * DEG_TO_RAD;
+  float meas[6];
+  measuredJoints(meas);
+  for (int i = 0; i < 6; i++) {
+    // simulator units: lift metres, swing/roll radians
+    in.joint[i] = (i < 2) ? meas[i] * 0.001f : meas[i] * DEG_TO_RAD;
+  }
+  in.clockPhase = policyClock;
+  layout_observation(in, obs);
+}
+
+void policyTick() {
+  build_observation(policyObs);
+  policy_forward(policyObs, policyAction);
+
+  // Same action -> joint mapping as TarsEnv.step(): lift +/-20 mm, swing
+  // +/-0.6 rad, hip roll asymmetric (inward 0.14 rad, outward 0.5 rad).
+  float liftL = policyAction[0] * 20.0f;
+  float liftR = policyAction[1] * 20.0f;
+  float swingL = policyAction[2] * 0.6f * RAD_TO_DEG;
+  float swingR = policyAction[3] * 0.6f * RAD_TO_DEG;
+  float rollL = policyAction[4] * (policyAction[4] < 0 ? 0.14f : 0.5f) * RAD_TO_DEG;
+  float rollR = policyAction[5] * (policyAction[5] > 0 ? 0.14f : 0.5f) * RAD_TO_DEG;
+
+  // Same slew limits as the scripted gait. Roll is policy-driven here, not
+  // forced back to zero.
+  curSwingL = approach(curSwingL, constrain(swingL, -SWING_LIMIT_DEG, SWING_LIMIT_DEG), 240.0 * DT);
+  curSwingR = approach(curSwingR, constrain(swingR, -SWING_LIMIT_DEG, SWING_LIMIT_DEG), 240.0 * DT);
+  curLiftL = approach(curLiftL, constrain(liftL, -LIFT_LIMIT_MM, LIFT_LIMIT_MM), 40.0 * DT);
+  curLiftR = approach(curLiftR, constrain(liftR, -LIFT_LIMIT_MM, LIFT_LIMIT_MM), 40.0 * DT);
+  curRollL = approach(curRollL, constrain(rollL, -ROLL_LIMIT_IN_DEG, ROLL_LIMIT_OUT_DEG), 60.0 * DT);
+  curRollR = approach(curRollR, constrain(rollR, -ROLL_LIMIT_OUT_DEG, ROLL_LIMIT_IN_DEG), 60.0 * DT);
+
+  policyClock += 2.0 * PI * DT;
+  if (policyClock > 2.0 * PI) policyClock -= 2.0 * PI;
+}
+#endif  // TARS_HAS_POLICY
+
 void setGesture(const String &name) {
   if (name.equalsIgnoreCase("OFF") || name.equalsIgnoreCase("NONE")) {
     gesture = -1;
@@ -228,7 +486,15 @@ float gestureEnvelope(const GestureSpec &g) {
 }
 
 void gaitTick() {
-  if (!walking) {
+#if TARS_ENCODERS
+  encoderTick();
+#endif
+
+  if (policyActive) {
+#if TARS_HAS_POLICY
+    policyTick();
+#endif
+  } else if (!walking) {
     // Gesture offsets on top of the manual pose.
     float gsL = 0, gsR = 0, glL = 0, glR = 0;
     if (gesture >= 0) {
@@ -269,10 +535,16 @@ void gaitTick() {
     curRollL = approach(curRollL, 0.0, 60.0 * DT);
     curRollR = approach(curRollR, 0.0, 60.0 * DT);
   }
+
+#if TARS_ENCODERS
+  jointCheckTick();
+#endif
+
   writeServos();
 
   // Release the swing servos after 5 s of stillness to save power.
-  bool settled = fabs(curSwingL - manSwingL) < 0.5 &&
+  bool settled = !policyActive &&
+                 fabs(curSwingL - manSwingL) < 0.5 &&
                  fabs(curSwingR - manSwingR) < 0.5 && !walking;
   if (settled && !servosReleased && millis() - lastMotion > 5000) {
     pwm.setPWM(CH_SWING_L, 0, 0);
@@ -288,18 +560,54 @@ void handleLine(String line) {
   lastMotion = millis();
   servosReleased = false;
 
-  if (line == "WALK" || line == "WALK F") {
+  if (line == "POLICY" || line == "POLICY START") {
+#if TARS_HAS_POLICY
+    policyActive = true;
+    walking = false;
+    gesture = -1;
+    policyClock = 0;
+#else
+    Serial.println("POLICY NONE");
+#endif
+  } else if (line == "POLICY STOP" || line == "POLICY OFF") {
+    policyActive = false;
+    manSwingL = manSwingR = 0;
+    manLift = 0;
+    manRollL = manRollR = 0;
+  } else if (line == "OBS") {
+#if TARS_HAS_POLICY
+    float obs[POLICY_OBS];
+    build_observation(obs);
+    Serial.print("OBS");
+    for (int i = 0; i < POLICY_OBS; i++) {
+      Serial.print(" ");
+      Serial.print(obs[i], 4);
+    }
+    Serial.println();
+#else
+    Serial.println("OBS NONE");
+#endif
+  } else if (line == "ENC") {
+#if TARS_ENCODERS
+    reportEncoders();
+#else
+    Serial.println("ENC OFF");
+#endif
+  } else if (line == "WALK" || line == "WALK F") {
+    policyActive = false;
     walking = true;
     reverseDir = false;
     phase = 0;
     gesture = -1;
   } else if (line == "WALK B") {
+    policyActive = false;
     walking = true;
     reverseDir = true;
     phase = 0;
     gesture = -1;
   } else if (line == "STOP") {
     walking = false;
+    policyActive = false;
     manSwingL = manSwingR = 0;
     manLift = 0;
     manRollL = manRollR = 0;
@@ -308,21 +616,25 @@ void handleLine(String line) {
     float rl, rr;
     if (sscanf(line.c_str(), "ROLL %f %f", &rl, &rr) == 2) {
       walking = false;
+      policyActive = false;
       manRollL = constrain(rl, -ROLL_LIMIT_IN_DEG, ROLL_LIMIT_OUT_DEG);
       manRollR = constrain(rr, -ROLL_LIMIT_OUT_DEG, ROLL_LIMIT_IN_DEG);
     }
   } else if (line.startsWith("FLOURISH ")) {
     walking = false;
+    policyActive = false;
     setGesture(line.substring(9));
   } else if (line.startsWith("POSE ")) {
     float sl, sr;
     if (sscanf(line.c_str(), "POSE %f %f", &sl, &sr) == 2) {
       walking = false;
+      policyActive = false;
       manSwingL = constrain(sl, -SWING_LIMIT_DEG, SWING_LIMIT_DEG);
       manSwingR = constrain(sr, -SWING_LIMIT_DEG, SWING_LIMIT_DEG);
     }
   } else if (line.startsWith("LIFT ")) {
     walking = false;
+    policyActive = false;
     manLift = constrain(line.substring(5).toFloat(), -LIFT_LIMIT_MM, LIFT_LIMIT_MM);
   } else if (line.startsWith("FREQ ")) {
     freq = constrain(line.substring(5).toFloat(), 0.3, 2.0);
@@ -355,12 +667,18 @@ void setup() {
   pwm.setOscillatorFrequency(27000000);
   pwm.setPWMFreq(50);
   imuOk = mpuInit();
+#if TARS_ENCODERS
+  encoderInit();
+#endif
   writeServos();
   lastMotion = millis();
   lastTick = millis();
   lastImuUs = micros();
   Serial.println(imuOk ? "TARS gait controller ready (IMU ok)"
                        : "TARS gait controller ready (no IMU)");
+#if TARS_HAS_POLICY
+  Serial.println("policy loaded");
+#endif
 }
 
 void loop() {

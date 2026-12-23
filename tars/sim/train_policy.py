@@ -50,7 +50,9 @@ def _init_worker(cfg):
                          randomize=cfg["randomize"], mass_kg=cfg["mass"],
                          torque_nm=cfg["torque"], reward_preset=cfg["reward"],
                          obs_feedback=cfg["obs_feedback"],
-                         obs_features=cfg["obs"], seed=os.getpid() % 100000)
+                         obs_features=cfg["obs"],
+                         roll_torque_nm=cfg["roll_torque"],
+                         seed=os.getpid() % 100000)
 
 
 def _worker_rollout(job):
@@ -146,6 +148,8 @@ def main():
                     help="override total mass in kg (lighter build)")
     ap.add_argument("--torque", type=float, default=None,
                     help="override hip/leg servo torque in Nm (stronger servos)")
+    ap.add_argument("--roll-torque", type=float, default=None,
+                    help="override only the two hip-roll servos' torque in Nm")
     ap.add_argument("--workers", type=int, default=4,
                     help="parallel rollout processes (1 = sequential)")
     ap.add_argument("--policy-bins", type=int, default=1,
@@ -172,6 +176,7 @@ def main():
                   mass_kg=args.mass, torque_nm=args.torque,
                   reward_preset=args.reward,
                   obs_features=args.obs,
+                  roll_torque_nm=args.roll_torque,
                   obs_feedback="commanded" if args.no_feedback else "measured")
     unit = "deg" if args.task == "turn" else "m"
 
@@ -190,6 +195,7 @@ def main():
     cfg = {"steps": steps, "task": args.task, "sensor_noise": args.sensor_noise,
            "randomize": not args.no_randomize, "mass": args.mass,
            "torque": args.torque, "reward": args.reward, "obs": args.obs,
+           "roll_torque": args.roll_torque,
            "obs_feedback": "commanded" if args.no_feedback else "measured"}
     pool = (ProcessPoolExecutor(max_workers=args.workers,
                                 initializer=_init_worker, initargs=(cfg,))
