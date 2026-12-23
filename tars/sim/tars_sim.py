@@ -553,6 +553,8 @@ class TarsEnv:
                  latency_range: tuple[int, int] | None = None,
                  noise_scale: float = 1.0,
                  torque_range: tuple[float, float] | None = None,
+                 friction_range: tuple[float, float] | None = None,
+                 softness_range: tuple[float, float] | None = None,
                  jitter_scale: float = 1.0,
                  turn_target_deg: float = 90.0, turn_rate: float = 0.8,
                  turn_tol_deg: float = 15.0, wide: bool | None = None):
@@ -567,14 +569,25 @@ class TarsEnv:
                            backlash_deg=backlash_deg, armature=armature,
                            wide=self.wide)
         # Domain randomization, all off by default (backward compatible).
-        # A torque range rewrites the actuator force limits every episode, so
-        # this env gets its own model instead of the shared cache entry.
-        if torque_range is not None:
+        # A torque range rewrites the actuator force limits and a surface
+        # range rewrites geom friction/solref every episode, so this env gets
+        # its own model instead of the shared cache entry.
+        if (torque_range is not None or friction_range is not None
+                or softness_range is not None):
             self.sim.model = copy.deepcopy(self.sim.model)
             self.sim.data = mujoco.MjData(self.sim.model)
         self.latency_range = latency_range
         self.noise_scale = float(noise_scale)
         self.torque_range = torque_range
+        # Contact-surface randomization edits the model's geom fields, so keep
+        # the authored values to rescale from at the start of every episode.
+        self.friction_range = friction_range
+        self.softness_range = softness_range
+        self.floor_geom = self.sim.model.geom("floor").id
+        self._base_geom_friction = self.sim.model.geom_friction.copy()
+        self._base_geom_solref = self.sim.model.geom_solref.copy()
+        self.friction_mu = None
+        self.softness_tau = None
         self.jitter_scale = float(jitter_scale)
         self._base_delay = self.sim.delay_steps
         self._base_forcerange = self.sim.model.actuator_forcerange.copy()
@@ -635,14 +648,45 @@ class TarsEnv:
         self.noise_rng = np.random.default_rng(0)
         self.gyro_bias = 0.0
 
+    def _randomize_surface(self, r):
+        """Resample contact friction and/or compliance for this episode.
+
+        MuJoCo combines the two geoms' contact parameters, so the floor alone
+        does not set the contact: friction is the element-wise maximum of the
+        pair and the solref time constants are averaged (equal solmix). Both
+        the floor and the foot geoms are therefore written, making the sampled
+        value the effective contact value. No-op (and no rng draw) when both
+        ranges are None.
+        """
+        model = self.sim.model
+        if self.friction_range is not None:
+            lo, hi = self.friction_range
+            self.friction_mu = float(r.uniform(lo, hi))
+            for gid in (self.floor_geom, *self.sim.foot_geoms):
+                base = self._base_geom_friction[gid]
+                # Scale the whole vector so sliding becomes mu while the
+                # authored torsional/rolling ratios are preserved.
+                scale = self.friction_mu / base[0] if base[0] > 0 else 1.0
+                model.geom_friction[gid] = base * scale
+        if self.softness_range is not None:
+            lo, hi = self.softness_range
+            self.softness_tau = float(r.uniform(lo, hi))
+            for gid in (self.floor_geom, *self.sim.foot_geoms):
+                solref = self._base_geom_solref[gid].copy()
+                solref[0] = self.softness_tau   # cheap compliance proxy
+                model.geom_solref[gid] = solref
+
     def reset(self, randomize: bool = False, rng=None):
         """Reset; with randomize, add manufacturing-tolerance noise so the
         policy can't overfit to one exact initial state. task="getup" always
         starts from a random fallen attitude, drawn deterministically from
         the seeded rng."""
         self.n_steps = 0
-        self.sim.reset()
         r = rng or self.rng
+        # Surface parameters are model state that the settle inside
+        # sim.reset() already feels, so resample them first.
+        self._randomize_surface(r)
+        self.sim.reset()
         # Resample domain randomization once per episode from the seeded rng,
         # so a run stays reproducible per seed.
         self.delay_steps = self._base_delay

@@ -27,6 +27,7 @@ from tars_sim import CTRL_HZ, TarsEnv  # noqa: E402
 
 def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
              latency_range=None, noise_scale=1.0, torque_range=None,
+             friction_range=None, softness_range=None,
              jitter_scale=1.0, speed_torque=False, deadband_deg=0.0,
              backlash_deg=0.0, armature=None, roll_torque_nm=None,
              mass_kg=None, battery_kg=None, fallen_max_up=0.3,
@@ -43,6 +44,8 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
                                latency_range=latency_range,
                                noise_scale=noise_scale,
                                torque_range=torque_range,
+                               friction_range=friction_range,
+                               softness_range=softness_range,
                                jitter_scale=jitter_scale,
                                speed_torque=speed_torque,
                                deadband_deg=deadband_deg,
@@ -225,6 +228,16 @@ def main():
                     metavar=("MIN", "MAX"),
                     help="per-episode servo torque range in Nm, applied as a "
                          "multiplier to the swing+roll forcerange, e.g. 1.5 2.0")
+    ap.add_argument("--friction-range", type=float, nargs=2, default=None,
+                    metavar=("MIN", "MAX"),
+                    help="per-episode sliding friction range for the floor and "
+                         "feet (MuJoCo uses the pair's element-wise max), e.g. "
+                         "0.4 1.0")
+    ap.add_argument("--softness-range", type=float, nargs=2, default=None,
+                    metavar=("MIN", "MAX"),
+                    help="per-episode contact solref time constant range in "
+                         "seconds (compliance proxy for carpet etc.), e.g. "
+                         "0.02 0.05")
     ap.add_argument("--jitter-scale", type=float, default=1.0,
                     help="multiply the reset initial-state randomization ranges")
     ap.add_argument("--speed-torque", action="store_true",
@@ -336,6 +349,8 @@ def main():
                     latency_range=args.latency_range,
                     noise_scale=args.noise_scale,
                     torque_range=args.torque_range,
+                    friction_range=args.friction_range,
+                    softness_range=args.softness_range,
                     jitter_scale=args.jitter_scale,
                     speed_torque=args.speed_torque,
                     deadband_deg=args.deadband,

@@ -35,7 +35,9 @@ from tars_sim import CTRL_HZ, TarsEnv  # noqa: E402
 def benchmark(path: Path, episodes: int, duration: float, seed0: int,
               mass_kg=None, torque_nm=None, roll_torque_nm=None,
               noise: bool = True, reward: str | None = None,
-              speed_torque: bool = False) -> dict:
+              speed_torque: bool = False, deadband_deg: float = 0.0,
+              backlash_deg: float = 0.0, armature=None,
+              latency_range=None) -> dict:
     data = json.loads(Path(path).read_text())
     # Replay on the reward the policy was trained on (v4 enables the success
     # stop and its info field); --reward overrides for comparison.
@@ -44,7 +46,9 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
                   sensor_noise=noise, reward_preset=preset,
                   obs_features=data.get("obs_features", "full"),
                   mass_kg=mass_kg, torque_nm=torque_nm,
-                  roll_torque_nm=roll_torque_nm, speed_torque=speed_torque)
+                  roll_torque_nm=roll_torque_nm, speed_torque=speed_torque,
+                  deadband_deg=deadband_deg, backlash_deg=backlash_deg,
+                  armature=armature, latency_range=latency_range)
     act = make_act_fn(data, env)
 
     yaws, survived, success, drift = [], [], [], []
@@ -106,6 +110,10 @@ def main():
     ap.add_argument("--torque", type=float, default=None)
     ap.add_argument("--roll-torque", type=float, default=None)
     ap.add_argument("--speed-torque", action="store_true")
+    ap.add_argument("--deadband", type=float, default=0.0)
+    ap.add_argument("--backlash", type=float, default=0.0)
+    ap.add_argument("--armature", type=float, default=None)
+    ap.add_argument("--latency-range", type=int, nargs=2, default=None)
     ap.add_argument("--noise", action=argparse.BooleanOptionalAction,
                     default=True, help="sensor noise (default: on)")
     ap.add_argument("--json", action="store_true")
@@ -116,7 +124,10 @@ def main():
         row = benchmark(p, args.episodes, args.duration, args.seed,
                         mass_kg=args.mass, torque_nm=args.torque,
                         roll_torque_nm=args.roll_torque, noise=args.noise,
-                        reward=args.reward, speed_torque=args.speed_torque)
+                        reward=args.reward, speed_torque=args.speed_torque,
+                        deadband_deg=args.deadband, backlash_deg=args.backlash,
+                        armature=args.armature,
+                        latency_range=tuple(args.latency_range) if args.latency_range else None)
         rows.append(row)
         succ = ("  success %5.1f%%" % row["success_pct"]
                 if row["success_pct"] is not None else "")

@@ -68,7 +68,7 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
               mass_kg=None, torque_nm=None, roll_torque_nm=None,
               battery_kg=None, noise: bool = True, speed_torque: bool = False,
               deadband_deg: float = 0.0, backlash_deg: float = 0.0,
-              armature=None) -> dict:
+              armature=None, latency_range=None) -> dict:
     data = json.loads(Path(path).read_text())
     task = data.get("task", "walk")
     env = TarsEnv(max_steps=int(duration * CTRL_HZ), task=task,
@@ -77,7 +77,8 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
                   mass_kg=mass_kg, torque_nm=torque_nm,
                   roll_torque_nm=roll_torque_nm, battery_kg=battery_kg,
                   speed_torque=speed_torque, deadband_deg=deadband_deg,
-                  backlash_deg=backlash_deg, armature=armature)
+                  backlash_deg=backlash_deg, armature=armature,
+                  latency_range=latency_range)
     act = make_act_fn(data, env)
 
     dists, speeds, survived, loads = [], [], [], []
@@ -129,6 +130,9 @@ def main():
                     help="gear backlash in degrees")
     ap.add_argument("--armature", type=float, default=None, metavar="KG_M2",
                     help="joint armature (reflected rotor inertia)")
+    ap.add_argument("--latency-range", type=int, nargs=2, default=None,
+                    metavar=("MIN", "MAX"),
+                    help="per-episode control latency range in control steps")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
@@ -140,7 +144,8 @@ def main():
                         battery_kg=args.battery, noise=not args.no_noise,
                         speed_torque=args.speed_torque,
                         deadband_deg=args.deadband,
-                        backlash_deg=args.backlash, armature=args.armature)
+                        backlash_deg=args.backlash, armature=args.armature,
+                        latency_range=tuple(args.latency_range) if args.latency_range else None)
         rows.append(row)
         print(f"{row['policy']:34s} survive {row['survival_pct']:5.1f}%  "
               f"dist {row['dist_mean']:+.3f} ± {row['dist_std']:.3f} m  "

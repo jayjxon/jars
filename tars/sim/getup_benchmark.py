@@ -59,13 +59,18 @@ def _stage_stats(hits, times, episodes: int) -> list[dict]:
 
 def benchmark(path: Path, episodes: int, duration: float, seed0: int,
               mass_kg=None, torque_nm=None, roll_torque_nm=None,
-              noise: bool = False) -> dict:
+              noise: bool = False, speed_torque: bool = False,
+              deadband_deg: float = 0.0, backlash_deg: float = 0.0,
+              armature=None, latency_range=None) -> dict:
     data = json.loads(Path(path).read_text())
     env = TarsEnv(max_steps=int(duration * CTRL_HZ), task="getup",
                   sensor_noise=noise,
                   obs_features=data.get("obs_features", "roll"),
                   mass_kg=mass_kg, torque_nm=torque_nm,
-                  roll_torque_nm=roll_torque_nm)
+                  roll_torque_nm=roll_torque_nm,
+                  speed_torque=speed_torque, deadband_deg=deadband_deg,
+                  backlash_deg=backlash_deg, armature=armature,
+                  latency_range=latency_range)
     act = make_act_fn(data, env)
 
     n_stages = len(GETUP_STAGES)
@@ -145,6 +150,11 @@ def main():
     ap.add_argument("--torque", type=float, default=None)
     ap.add_argument("--roll-torque", type=float, default=None)
     ap.add_argument("--noise", action="store_true", help="add sensor noise")
+    ap.add_argument("--speed-torque", action="store_true")
+    ap.add_argument("--deadband", type=float, default=0.0)
+    ap.add_argument("--backlash", type=float, default=0.0)
+    ap.add_argument("--armature", type=float, default=None)
+    ap.add_argument("--latency-range", type=int, nargs=2, default=None)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
@@ -152,7 +162,11 @@ def main():
     for p in args.policies:
         row = benchmark(p, args.episodes, args.duration, args.seed,
                         mass_kg=args.mass, torque_nm=args.torque,
-                        roll_torque_nm=args.roll_torque, noise=args.noise)
+                        roll_torque_nm=args.roll_torque, noise=args.noise,
+                        speed_torque=args.speed_torque,
+                        deadband_deg=args.deadband, backlash_deg=args.backlash,
+                        armature=args.armature,
+                        latency_range=tuple(args.latency_range) if args.latency_range else None)
         rows.append(row)
         t = row["time_to_upright_mean_s"]
         print(f"{row['policy']:34s} standing {row['success_pct']:5.1f}%  "
