@@ -134,7 +134,9 @@ sim.data.qvel[sim._dof["swing_l"]] = 3.0
 tgt = np.zeros(sim.model.nu)
 tgt[2] = 1.0
 q = sim.data.qpos[sim._qpos["swing_l"]]
-tau = (sim._torque_speed_target(tgt)[2] - q) * sim.act_kp[2]
+# net actuator force = kp*err - kv*v (the envelope limits the NET force)
+tau = ((sim._torque_speed_target(tgt)[2] - q) * sim.act_kp[2]
+       - sim.act_kv[2] * 3.0)
 want = 1.08 * (1 - 3.0 / 5.9)
 check("speed-torque envelope", abs(tau - want) < 0.02,
       f"tau(3 rad/s)={tau:.2f} Nm  expect={want:.2f} Nm")

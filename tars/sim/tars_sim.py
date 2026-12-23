@@ -200,6 +200,8 @@ class TarsSim:
                                 for i in range(self.model.nu)])
         self.act_qadr = self.model.jnt_qposadr[self.act_jnt]
         self.act_kp = self.model.actuator_gainprm[:, 0].copy()
+        # position actuators are kp*ctrl - kp*q - kv*qvel, i.e. biasprm[2] = -kv
+        self.act_kv = -self.model.actuator_biasprm[:, 2].copy()
         # stall force is the actuator's own limit; the MG996R spends it
         # linearly down to ~5.9 rad/s no-load. Only the rotary servos get the
         # envelope: the lift is a rack with its own force limit, not a servo.
@@ -276,19 +278,24 @@ class TarsSim:
         return self._target.copy()
 
     def _torque_speed_target(self, target: np.ndarray) -> np.ndarray:
-        """Position targets whose P error is capped by the speed-torque curve.
+        """Position targets that respect the speed-torque curve.
 
-        Rather than clipping ``actuator_force`` after the fact (MuJoCo
-        recomputes it every step), the error the servo sees is limited so
-        ``kp * error`` never exceeds the force the motor can make at the
-        current joint speed: tau(v) = tau_stall * max(0, 1 - |v|/v_noload).
-        The ``kv`` damping term stays as-is (it only brakes the joint).
+        A MuJoCo position actuator delivers ``kp*err - kv*v``. Capping only
+        the P term leaves ``kv`` as an extra brake, which yields an effective
+        no-load speed of ~0.5 rad/s instead of ~5.9 and a full-torque brake at
+        speed. Instead the NET force is clamped to what the motor can make at
+        the current speed, ``tau(v) = tau_stall * max(0, 1 - |v|/v_noload)``,
+        and the target is solved back from that force:
+        ``kp*err = F_clamped + kv*v``.
         """
         q = self.data.qpos[self.act_qadr]
-        speed = np.abs(self.data.qvel[self.act_dof])
+        v = self.data.qvel[self.act_dof]
+        speed = np.abs(v)
         frac = np.clip(1.0 - speed / self.no_load_speed, 0.0, 1.0)
-        err_max = self.stall_force * frac / np.maximum(self.act_kp, 1e-9)
-        return q + np.clip(target - q, -err_max, err_max)
+        tau = self.stall_force * frac
+        force = self.act_kp * (target - q) - self.act_kv * v
+        force = np.clip(force, -tau, tau)
+        return q + (force + self.act_kv * v) / np.maximum(self.act_kp, 1e-9)
 
     # ---------------------------------------------------------------- state
     def pose(self):
