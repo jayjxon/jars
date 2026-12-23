@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""Self-righting benchmark: success rate over randomized fallen poses.
+"""Staged self-righting benchmark over randomized fallen poses.
 
 Each episode starts from a freshly sampled fallen attitude (seeded, see
-TarsEnv._reset_fallen): face up, face down, either side, or inverted. Reports
-the success rate (up-axis > 0.9 for a few consecutive steps), the average
-time-to-upright over successful episodes, and a breakdown by initial attitude
-so a policy that only handles one quadrant is visible.
+TarsEnv._reset_fallen): face up, face down, either side, or inverted. The
+report is staged rather than one binary:
+
+    0.5  reoriented  - lying stably on the belly/back or rolled onto the feet
+    0.7  over_feet   - feet under the COM, a foot carries weight
+    0.9  standing    - what the old benchmark called success
+
+A stage counts only after the up-axis has stayed above its threshold for
+``upright_steps`` steps in a stable state (not a reset bounce). For every
+stage the benchmark reports the success rate and the time to reach it, both
+overall and per initial quadrant, so a policy that only handles one attitude
+is visible.
 
     nix develop .#sim
     python tars/sim/getup_benchmark.py tars/sim/policies/getup_ars.json --episodes 50
@@ -23,13 +31,30 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from benchmark_policy import make_act_fn  # noqa: E402
-from tars_sim import CTRL_HZ, TarsEnv  # noqa: E402
+from tars_sim import CTRL_HZ, GETUP_STAGES, TarsEnv  # noqa: E402
 
 
 def _quadrant(roll: float, pitch: float) -> str:
     r = "R+" if roll >= 0 else "R-"
     p = "P+" if pitch >= 0 else "P-"
     return f"{p}{r}"
+
+
+def _stage_stats(hits, times, episodes: int) -> list[dict]:
+    """Per-stage success count/rate and time statistics."""
+    out = []
+    for (thr, name), hit, ts in zip(GETUP_STAGES, hits, times):
+        arr = np.asarray(ts, dtype=float) if ts else np.zeros(0)
+        out.append({
+            "threshold": thr,
+            "name": name,
+            "success": int(hit),
+            "episodes": episodes,
+            "success_pct": 100.0 * hit / max(episodes, 1),
+            "time_mean_s": float(arr.mean()) if arr.size else None,
+            "time_median_s": float(np.median(arr)) if arr.size else None,
+        })
+    return out
 
 
 def benchmark(path: Path, episodes: int, duration: float, seed0: int,
@@ -43,7 +68,11 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
                   roll_torque_nm=roll_torque_nm)
     act = make_act_fn(data, env)
 
-    successes, times, final_up, init_ups = [], [], [], []
+    n_stages = len(GETUP_STAGES)
+    stage_hits = [0] * n_stages
+    stage_times: list[list[float]] = [[] for _ in range(n_stages)]
+    stage_dist = [0] * (n_stages + 1)
+    final_up, max_up, init_ups = [], [], []
     by_quadrant: dict = {}
     for ep in range(episodes):
         env.rng = np.random.default_rng(seed0 + ep)
@@ -56,28 +85,49 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
             steps += 1
             if done:
                 break
-        ok = bool(info.get("success"))
-        successes.append(ok)
+        stages = list(info.get("stages", [False] * n_stages))
+        times = list(info.get("stage_times", [None] * n_stages))
+        stage = int(info.get("stage", 0))
+        stage_dist[stage] += 1
         final_up.append(float(info.get("up", 0.0)))
-        if ok:
-            times.append(steps / CTRL_HZ)
+        max_up.append(float(info.get("max_up", 0.0)))
         q = _quadrant(env.init_roll, env.init_pitch)
-        hit = by_quadrant.setdefault(q, [0, 0])
-        hit[0] += int(ok)
-        hit[1] += 1
+        qd = by_quadrant.setdefault(q, {
+            "hits": [0] * n_stages, "times": [[] for _ in range(n_stages)],
+            "episodes": 0, "max_up": []})
+        qd["episodes"] += 1
+        qd["max_up"].append(max_up[-1])
+        for i, hit in enumerate(stages):
+            stage_hits[i] += int(hit)
+            if hit and times[i] is not None:
+                stage_times[i].append(float(times[i]))
+            qd["hits"][i] += int(hit)
+            if hit and times[i] is not None:
+                qd["times"][i].append(float(times[i]))
 
-    times_arr = np.asarray(times) if times else np.zeros(0)
+    upright_times = stage_times[-1]
+    times_arr = np.asarray(upright_times) if upright_times else np.zeros(0)
+    stage_rows = _stage_stats(stage_hits, stage_times, episodes)
     return {
         "policy": Path(path).name,
         "episodes": episodes,
-        "success_pct": 100.0 * float(np.mean(successes)),
-        "time_to_upright_mean_s": float(times_arr.mean()) if times else None,
-        "time_to_upright_median_s": float(np.median(times_arr)) if times else None,
+        # Backward-compatible headline: stage 3 is the old success test.
+        "success_pct": stage_rows[-1]["success_pct"],
+        "time_to_upright_mean_s": float(times_arr.mean()) if times_arr.size else None,
+        "time_to_upright_median_s": float(np.median(times_arr)) if times_arr.size else None,
         "final_up_mean": float(np.mean(final_up)),
+        "max_up_mean": float(np.mean(max_up)),
         "init_up_mean": float(np.mean(init_ups)),
         "init_up_min": float(np.min(init_ups)),
-        "by_quadrant": {q: {"success": v[0], "episodes": v[1]}
-                        for q, v in sorted(by_quadrant.items())},
+        "stages": _stage_stats(stage_hits, stage_times, episodes),
+        "stage_distribution": {str(i): stage_dist[i]
+                               for i in range(n_stages + 1)},
+        "by_quadrant": {
+            q: {"episodes": v["episodes"],
+                "success": v["hits"][-1],
+                "max_up_mean": float(np.mean(v["max_up"])),
+                "stages": _stage_stats(v["hits"], v["times"], v["episodes"])}
+            for q, v in sorted(by_quadrant.items())},
     }
 
 
@@ -105,13 +155,28 @@ def main():
                         roll_torque_nm=args.roll_torque, noise=args.noise)
         rows.append(row)
         t = row["time_to_upright_mean_s"]
-        print(f"{row['policy']:34s} success {row['success_pct']:5.1f}%  "
+        print(f"{row['policy']:34s} standing {row['success_pct']:5.1f}%  "
               f"time {('%.2f s' % t) if t is not None else '   -  '}  "
-              f"final up {row['final_up_mean']:+.2f}  "
+              f"max up {row['max_up_mean']:+.2f}  "
               f"(init up {row['init_up_mean']:+.2f} "
               f"[{row['init_up_min']:+.2f}, ...])", flush=True)
+        for s in row["stages"]:
+            tm = s["time_mean_s"]
+            print(f"    up>={s['threshold']:.1f} {s['name']:10s} "
+                  f"{s['success']:3d}/{s['episodes']:<3d} "
+                  f"({s['success_pct']:5.1f}%)  "
+                  f"time {('%.2f s' % tm) if tm is not None else '   -  '}",
+                  flush=True)
+        print(f"    final stage distribution "
+              f"{row['stage_distribution']}", flush=True)
         for q, v in row["by_quadrant"].items():
-            print(f"    {q}: {v['success']}/{v['episodes']}", flush=True)
+            cells = "  ".join(
+                f"{s['name']} {s['success']}/{s['episodes']}"
+                + (f" @{s['time_mean_s']:.1f}s"
+                   if s["time_mean_s"] is not None else "")
+                for s in v["stages"])
+            print(f"    {q}: {cells}  max up {v['max_up_mean']:+.2f}",
+                  flush=True)
     if args.json:
         print(json.dumps(rows, indent=2))
 

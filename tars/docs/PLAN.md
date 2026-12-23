@@ -84,6 +84,17 @@ Exit check: a single leg lifts, swings and holds under its own weight.
     joint observations with no contacts or root velocity). Tools:
     `getup_benchmark.py` (success rate, median time, per-quadrant) and
     `self_right.py` (getup -> walk handover). Implemented, NOT yet trained.
+  - Getup feasibility re-diagnosis (2026-12-23): up > 0.9 was unreachable in
+    the old setup (max observed ~0.5), and a do-nothing policy already scored
+    1/50 - the reported "2% success" was the do-nothing baseline, not
+    self-righting. At 1.08 Nm one leg makes 10.5 N vertical vs 16.1 N weight
+    (2 Nm: 19.4 N, 1.2x). The old reward's 25/episode alive bonus plus 20-30
+    of action penalties dwarfed the ~2.5 reachable up-potential, so lying
+    still was optimal; the up term also has zero first-order gradient for
+    the swing servo's rotation in back/front poses. Side->back tipping needs
+    0.71 Nm of the 2.16 available. Rework: staged 0.5/0.7/0.9 success metric,
+    potential-based reward (up + COM height + foot load, alive 1e-3/step),
+    and the wide +/-166 deg joint for getup.
   - Diagnosed cause of fragility: the surviving gait runs above 70% servo
     load 72% of the time and peaks at 100% - no torque margin.
   - Sensor noise (IMU bias drift + white noise): the clean policy is fragile

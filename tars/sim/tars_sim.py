@@ -357,6 +357,24 @@ class TarsSim:
                     hit[j] = True
         return hit[0], hit[1]
 
+    def foot_load(self) -> float:
+        """Vertical contact force carried by the feet (N), a weight proxy.
+
+        Sums the normal component of every foot contact, projected on world z.
+        Standing on both feet gives ~the robot's weight; a foot merely
+        brushing the floor gives a few N, so callers can normalise by weight.
+        """
+        total = 0.0
+        res = np.zeros(6)
+        for i in range(self.data.ncon):
+            c = self.data.contact[i]
+            if c.geom1 in self.foot_geoms or c.geom2 in self.foot_geoms:
+                mujoco.mj_contactForce(self.model, self.data, i, res)
+                # contact frame: first axis is the normal (column 0)
+                frame = np.asarray(c.frame).reshape(3, 3)
+                total += abs(res[0] * frame[2, 0])
+        return total
+
     def servo_load(self) -> float:
         """Peak actuator force as a fraction of its limit (1.0 = saturated)."""
         force = np.abs(self.data.actuator_force)
@@ -475,6 +493,37 @@ TURN_V4 = {
     "power_w": 0.002, "alive": 0.5, "success_bonus": 50.0, "fall_pen": 100.0,
 }
 
+# Staged self-righting: (up-axis threshold, name). The torso up-axis is 1 when
+# standing, 0 lying on its side/back, -1 inverted. A fallen start is drawn
+# with |up| <= fallen_max_up (0.3), so:
+#   0.5 - reoriented: lying stably on the belly/back or rolled onto the feet;
+#   0.7 - over feet: the feet are under the COM, the robot can push;
+#   0.9 - standing: what the old single success test measured.
+# Success at a stage means holding the threshold for upright_steps in a row.
+GETUP_STAGES = ((0.5, "reoriented"), (0.7, "over_feet"), (0.9, "standing"))
+
+# Get-up reward. Measured in this sim (50 Hz, 400 steps = 8 s):
+#   * A fallen start has |up| <= 0.3 and torso z 0.08-0.12 m; standing is
+#     up = 1 and z ~ 0.212 m. The up potential spans -0.3 -> 0.9 = 1.2 units,
+#     the height potential ~0.11 m.
+#   * Weight is 16.1 N. One leg makes at most 10.5 N at the stock 1.08 Nm
+#     (cannot carry the robot) and 19.4 N at 2 Nm (1.2x weight), so the
+#     weight-bearing term is normalised by weight and only pays with the
+#     stronger servo.
+#   * The old reward paid 0.1 alive/step (40/episode) plus 0.02 per action
+#     unit (20-30/episode) against a reachable up potential of ~2.5, so lying
+#     still won. Here alive + action penalties total < 1.5 per episode.
+GETUP = {
+    "up_w": 2.0,          # 1.2 up span -> 2.4, the dominant potential
+    "height_w": 8.0,      # 0.11 m -> 0.9, about one stage
+    "support_w": 0.5,     # potential for putting a foot on the ground
+    "bearing_w": 0.002,   # per step, <= 0.8 over 400 steps at full weight
+    "power_w": 1e-4,      # ~3 W mean -> 0.12 over an episode
+    "action_w": 2e-4,     # random policy ~7 units/step -> <= 0.6
+    "alive": 1e-3,        # 0.4/episode, a sixth of the up potential
+    "stage_bonus": (0.5, 1.0, 2.0),   # 3.5 for the full stand
+}
+
 
 class TarsEnv:
     """Minimal Gym-style env (no gym dependency) for training a walking policy.
@@ -483,10 +532,12 @@ class TarsEnv:
            6 joint vel, 3 root vel, contacts?, sin/cos clock]
     act:  6 continuous values in [-1, 1] -> lift/swing/roll targets
 
-    task="getup" starts from a random fallen attitude and rewards turning the
-    torso up-axis toward +z. Its observation drops contacts and root linear
-    velocity (the real robot has neither sensor), so it is what the IMU,
-    encoders and commanded joints can actually measure.
+    task="getup" starts from a random fallen attitude and rewards a staged
+    up-axis/COM-height/foot-load potential (see GETUP and GETUP_STAGES). It
+    uses the wide +/-166 deg leg joint by default (``wide=None`` -> wide only
+    for getup), and its observation drops contacts and root linear velocity
+    (the real robot has neither sensor), so it is what the IMU, encoders and
+    commanded joints can actually measure.
     """
 
     def __init__(self, max_steps: int = 2000, seed: int = 0, task: str = "walk",
@@ -504,12 +555,17 @@ class TarsEnv:
                  torque_range: tuple[float, float] | None = None,
                  jitter_scale: float = 1.0,
                  turn_target_deg: float = 90.0, turn_rate: float = 0.8,
-                 turn_tol_deg: float = 15.0):
+                 turn_tol_deg: float = 15.0, wide: bool | None = None):
+        # wide=None keeps every existing task on the stock joint; getup opts
+        # into the +/-166 deg v2 joint so a foot can reach the floor from an
+        # inverted pose (the joint range is a limit, not the action scale).
+        self.wide = (task == "getup") if wide is None else bool(wide)
         self.sim = TarsSim(mass_kg=mass_kg, torque_nm=torque_nm,
                            roll_torque_nm=roll_torque_nm,
                            battery_kg=battery_kg, speed_torque=speed_torque,
                            deadband_deg=deadband_deg,
-                           backlash_deg=backlash_deg, armature=armature)
+                           backlash_deg=backlash_deg, armature=armature,
+                           wide=self.wide)
         # Domain randomization, all off by default (backward compatible).
         # A torque range rewrites the actuator force limits every episode, so
         # this env gets its own model instead of the shared cache entry.
@@ -547,7 +603,7 @@ class TarsEnv:
         self._last_ctrl = np.zeros(6)
         # getup: upright counts as up-axis > 0.9 for this many steps in a row
         self.upright_steps = upright_steps
-        self.upright_up = 0.9
+        self.upright_up = GETUP_STAGES[-1][0]
         self.fallen_max_up = fallen_max_up
         self._last_up = 0.0
         self._last_z = 0.0
@@ -555,6 +611,21 @@ class TarsEnv:
         self.init_up = 0.0
         self.init_roll = 0.0
         self.init_pitch = 0.0
+        # getup staged success state (thresholds from GETUP_STAGES)
+        self.stage_thresholds = tuple(t for t, _ in GETUP_STAGES)
+        self._stage_counts = [0] * len(GETUP_STAGES)
+        self._stage_reached = [False] * len(GETUP_STAGES)
+        self._stage_times: list = [None] * len(GETUP_STAGES)
+        self._last_support = 0.0
+        self._max_up = 0.0
+        # the wide joint's full travel is usable; the stock joint stays at the
+        # original +-0.6 rad action scale
+        self.swing_scale = 0.6
+        if self.wide:
+            self.swing_scale = float(np.abs(
+                self.sim.model.actuator_ctrlrange[2:4]).max())
+        self.weight_n = float(-self.sim.model.opt.gravity[2]
+                              * self.sim.model.body_mass.sum())
         roll = 2 if obs_features in ("roll", "full") else 0
         contact = 2 if (obs_features == "full" and task != "getup") else 0
         root_vel = 0 if task == "getup" else 3
@@ -632,8 +703,10 @@ class TarsEnv:
         up-axis dot world-z stays within +-fallen_max_up (>= ~72 deg from
         vertical) - face up, face down and both sides, in all four roll/pitch
         quadrants, without balancing on its head. Torso height is low, every
-        joint is uniform within its range, all velocities are zero. One
-        physics step settles the initial contacts.
+        joint is uniform within its range, all velocities are zero. The pose
+        is then settled for 0.1 s of physics with zero control: dropping it
+        from 8-12 cm leaves a large contact impulse, and one step was enough
+        to fling a do-nothing robot through the staged success thresholds.
         """
         model, d = self.sim.model, self.sim.data
         for _ in range(1000):
@@ -641,22 +714,30 @@ class TarsEnv:
             pitch = rng.uniform(-math.pi, math.pi)
             yaw = rng.uniform(-math.pi, math.pi)
             R = _rot_xyz(roll, pitch, yaw)
-            if abs(R[2, 2]) <= self.fallen_max_up:
+            if abs(R[2, 2]) > self.fallen_max_up:
+                continue
+            d.qpos[:3] = [rng.uniform(-0.05, 0.05), rng.uniform(-0.05, 0.05),
+                          rng.uniform(0.08, 0.12)]
+            d.qpos[3:7] = _mat_to_quat(R)
+            for n in JOINT_NAMES:
+                lo, hi = model.jnt_range[model.joint(n).id]
+                d.qpos[self.sim._qpos[n]] = rng.uniform(lo, hi)
+            d.qvel[:] = 0.0
+            d.ctrl[:] = 0.0
+            mujoco.mj_forward(model, d)
+            for _step in range(100):   # 0.1 s at the 1 ms physics step
+                mujoco.mj_step(model, d)
+            mujoco.mj_forward(model, d)
+            if abs(self.sim.up()) <= self.fallen_max_up:
                 break
-        d.qpos[:3] = [rng.uniform(-0.05, 0.05), rng.uniform(-0.05, 0.05),
-                      rng.uniform(0.08, 0.12)]
-        d.qpos[3:7] = _mat_to_quat(R)
-        for n in JOINT_NAMES:
-            lo, hi = model.jnt_range[model.joint(n).id]
-            d.qpos[self.sim._qpos[n]] = rng.uniform(lo, hi)
-        d.qvel[:] = 0.0
-        d.ctrl[:] = 0.0
-        mujoco.mj_forward(model, d)
-        mujoco.mj_step(model, d)        # settle one physics step
-        mujoco.mj_forward(model, d)
         self._last_up = self.sim.up()
         self._last_z = float(d.xpos[self.sim.torso_id][2])
         self._upright_count = 0
+        self._stage_counts = [0] * len(GETUP_STAGES)
+        self._stage_reached = [False] * len(GETUP_STAGES)
+        self._stage_times = [None] * len(GETUP_STAGES)
+        self._last_support = 0.0
+        self._max_up = self._last_up
         self._last_action = np.zeros(6)
         self._last_ctrl = np.zeros(6)
         self.init_up = self._last_up
@@ -699,7 +780,8 @@ class TarsEnv:
         # asymmetric hip-roll range: rolling inward is torso-limited
         roll_l = a[4] * (0.14 if a[4] < 0 else 0.5)
         roll_r = a[5] * (0.14 if a[5] > 0 else 0.5)
-        ctrl = (a[0] * 0.02, a[1] * 0.02, a[2] * 0.6, a[3] * 0.6, roll_l, roll_r)
+        ctrl = (a[0] * 0.02, a[1] * 0.02, a[2] * self.swing_scale,
+                a[3] * self.swing_scale, roll_l, roll_r)
 
         x0 = self.sim.pose()[0][0]
         yaw0 = self.sim.yaw()
@@ -749,34 +831,63 @@ class TarsEnv:
         return self.obs(pose), float(reward), done, info
 
     def _getup_step(self, a: np.ndarray, pose, action_delta: float):
-        """Self-righting reward: up-axis progress, height, then a success stop.
+        """Self-righting reward: staged up potential + COM height + feet.
 
-        Dense terms are potential differences (they telescope to the final
-        state), so holding still earns nothing while standing up earns the
-        whole potential. Success is up-axis > 0.9 for upright_steps in a row,
-        reported in info separately from the return.
+        Every shaping term is a potential difference, so the reward telescopes
+        and holding still earns nothing. The up term is the main signal, but
+        it has no first-order gradient when the swing axis is vertical (lying
+        on a side), so torso height and foot load break that symmetry: raising
+        the COM or loading a foot pays even before the attitude changes.
+        Success is latched per stage (GETUP_STAGES) after upright_steps above
+        the threshold; stage 3 (up > 0.9) ends the episode as before.
         """
+        c = GETUP
         pos, pitch = pose
         up = self.sim.up()
+        z = float(pos[2])
+        cl, cr = self.sim.contacts()
+        support = 1.0 if (cl or cr) else 0.0
+        bearing = min(1.0, self.sim.foot_load() / max(self.weight_n, 1e-6))
         reward = (
-            5.0 * (up - self._last_up)          # progress toward upright
-            + 1.0 * up                          # sustained uprightness
-            + 2.0 * (pos[2] - self._last_z)      # progress toward standing height
-            - 0.0005 * self.sim.power()          # energy proxy
-            - 0.02 * action_delta               # wild motion
-            - 0.02 * float(np.abs(a).sum())      # action magnitude
-            + 0.1                               # alive
+            c["up_w"] * (up - self._last_up)
+            + c["height_w"] * (z - self._last_z)
+            + c["support_w"] * (support - self._last_support)
+            + c["bearing_w"] * bearing
+            - c["power_w"] * self.sim.power()
+            - c["action_w"] * action_delta
+            - c["action_w"] * float(np.abs(a).sum())
+            + c["alive"]
         )
         self._last_up = up
-        self._last_z = float(pos[2])
-        self._upright_count = self._upright_count + 1 if up > self.upright_up else 0
-        success = self._upright_count >= self.upright_steps
-        if success:
-            reward += 10.0
+        self._last_z = z
+        self._last_support = support
+        self._max_up = max(self._max_up, up)
+        # A stage counts only when it is a stable state, not a bounce: low
+        # root angular speed, not above standing height, and (for "over feet"
+        # and "standing") a foot actually on the ground. Without this, the
+        # one-step reset settle can fling a do-nothing robot through up > 0.7.
+        ang_speed = float(np.linalg.norm(self.sim.data.qvel[3:6]))
+        stable = (ang_speed < 3.0
+                  and z <= self.sim.standing_z + 0.03)
+        for i, thr in enumerate(self.stage_thresholds):
+            ok = up > thr and stable and (i == 0 or support > 0)
+            self._stage_counts[i] = self._stage_counts[i] + 1 if ok else 0
+            if (not self._stage_reached[i]
+                    and self._stage_counts[i] >= self.upright_steps):
+                self._stage_reached[i] = True
+                self._stage_times[i] = self.n_steps / CTRL_HZ
+                reward += c["stage_bonus"][i]
+        self._upright_count = self._stage_counts[-1]
+        stage = max((i + 1 for i, hit in enumerate(self._stage_reached)
+                     if hit), default=0)
+        success = self._stage_reached[-1]
         done = success or self.n_steps >= self.max_steps
-        info = {"x": float(pos[0]), "z": float(pos[2]), "pitch": float(pitch),
-                "up": up, "success": success,
-                "time_to_upright": (self.n_steps / CTRL_HZ) if success else None,
+        info = {"x": float(pos[0]), "z": z, "pitch": float(pitch),
+                "up": up, "max_up": self._max_up, "success": success,
+                "stage": stage, "stages": list(self._stage_reached),
+                "stage_times": list(self._stage_times),
+                "support": support, "bearing": bearing,
+                "time_to_upright": (self._stage_times[-1] if success else None),
                 "servo_load": self.sim.servo_load()}
         return self.obs(pose), float(reward), done, info
 
