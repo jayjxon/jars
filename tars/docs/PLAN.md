@@ -65,6 +65,10 @@ Exit check: a single leg lifts, swings and holds under its own weight.
     0.172 m at 2.0 Nm, both fell. At 2 Nm servo saturation drops from 74%
     to 18% of steps yet it still falls - control/mechanism, not torque, is
     the bottleneck.
+  - Joint feedback matters: with measured joint states, basic-obs ARS finds a
+    survivor (ars16: 0.84 m, 0.10 m/s, 100%); pretending there are no encoders
+    (commanded-only observations) finds none (ars17). Supports the ~$20-25
+    AS5600 + INA226 feedback option in the BOM.
   - Documented state of the art for this morphology is ~0.1 m/s; rolling is
     the proven speed mode.
 
