@@ -300,6 +300,12 @@ def main():
     args.out.write_text(json.dumps({
         "task": args.task,
         "sensor_noise": args.sensor_noise,
+        # Record the model the eval numbers belong to: replaying without
+        # these flags measures a different robot.
+        "mass_kg": args.mass, "torque_nm": args.torque,
+        "roll_torque_nm": args.roll_torque,
+        "reward": args.reward, "randomize": not args.no_randomize,
+        "obs_feedback": "commanded" if args.no_feedback else "measured",
         "policy_bins": bins,
         "obs_features": args.obs,
         "A": best_A.tolist(), "mean": mean.tolist(), "std": std.tolist(),

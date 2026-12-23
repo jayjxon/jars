@@ -27,7 +27,8 @@ from tars_sim import CTRL_HZ, TarsEnv  # noqa: E402
 def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
              latency_range=None, noise_scale=1.0, torque_range=None,
              jitter_scale=1.0, speed_torque=False, deadband_deg=0.0,
-             backlash_deg=0.0, armature=None, roll_torque_nm=None):
+             backlash_deg=0.0, armature=None, roll_torque_nm=None,
+             mass_kg=None, battery_kg=None):
     import gymnasium as gym
     from gymnasium import spaces
 
@@ -44,7 +45,8 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
                                speed_torque=speed_torque,
                                deadband_deg=deadband_deg,
                                backlash_deg=backlash_deg, armature=armature,
-                               roll_torque_nm=roll_torque_nm)
+                               roll_torque_nm=roll_torque_nm,
+                               mass_kg=mass_kg, battery_kg=battery_kg)
             self.observation_space = spaces.Box(
                 -np.inf, np.inf, (self.env.obs_dim,), np.float32)
             self.action_space = spaces.Box(
@@ -77,24 +79,34 @@ def policy_kwargs(g_sde: bool, net_arch: tuple[int, int]) -> dict:
 
 
 def evaluate(model, vec_norm=None, torque_nm=None, seconds=8.0,
-             task="walk") -> dict:
+             task="walk", randomize=False, seed=None, **env_kwargs) -> dict:
     """Deterministic run: distance, survival, torque margin and jank.
+
+    Every TarsEnv option (sensor_noise, latency_range, noise_scale,
+    torque_range, jitter_scale, speed_torque, deadband_deg, backlash_deg,
+    armature, roll_torque_nm, mass_kg, battery_kg) is accepted as a keyword
+    argument and applied to the eval env, exactly like make_gym does for
+    training: evaluating a policy on a different model than it trained on
+    measures nothing. ``randomize``/``seed`` control the initial-state jitter
+    (training resets with randomize=True).
 
     For task="getup" the reset samples a fallen pose, so this reports the
     up-axis progress and whether the policy reached upright in time.
     """
     env = TarsEnv(max_steps=int(seconds * CTRL_HZ), task=task,
-                  torque_nm=torque_nm)
-    obs_rms = vec_norm.obs_rms if vec_norm is not None else None
-    obs = env.reset()
+                  torque_nm=torque_nm, **env_kwargs)
+    if seed is not None:
+        env.rng = np.random.default_rng(seed)
+    obs = env.reset(randomize=randomize)
     x0 = env.sim.pose()[0][0]
     loads, pitches, jerks = [], [], []
     info: dict = {}
     prev = np.zeros(env.act_dim)
     for _ in range(int(seconds * CTRL_HZ)):
-        if obs_rms is not None:
-            x = np.clip((obs - obs_rms.mean) / np.sqrt(obs_rms.var + 1e-8),
-                        -10, 10).astype(np.float32)
+        if vec_norm is not None:
+            # Use the loaded statistics (mean/var, epsilon and clip_obs) rather
+            # than re-deriving them with hardcoded constants.
+            x = vec_norm.normalize_obs(obs)
         else:
             x = obs
         action, _ = model.predict(x, deterministic=True)
@@ -202,6 +214,10 @@ def main():
                     help="reflected rotor inertia per joint in kg m^2")
     ap.add_argument("--roll-torque", type=float, default=None,
                     help="override only the two hip-roll servos' torque in Nm")
+    ap.add_argument("--mass", type=float, default=None,
+                    help="override total mass in kg (lighter build)")
+    ap.add_argument("--battery", type=float, default=None,
+                    help="override only the battery pack mass in kg")
     ap.add_argument("--gSDE", action="store_true",
                     help="generalized state-dependent exploration "
                          "(use_sde=True, sde_sample_freq=4, log_std_init=-2)")
@@ -265,20 +281,24 @@ def main():
                 self.next_save += self.every
             return True
 
+    # One source of truth for the model/domain options: training and the
+    # post-training eval must see exactly the same env.
+    env_opts = dict(torque_nm=args.torque,
+                    sensor_noise=args.sensor_noise,
+                    latency_range=args.latency_range,
+                    noise_scale=args.noise_scale,
+                    torque_range=args.torque_range,
+                    jitter_scale=args.jitter_scale,
+                    speed_torque=args.speed_torque,
+                    deadband_deg=args.deadband,
+                    backlash_deg=args.backlash,
+                    armature=args.armature,
+                    roll_torque_nm=args.roll_torque,
+                    mass_kg=args.mass,
+                    battery_kg=args.battery)
+
     def make():
-        return make_gym(torque_nm=args.torque,
-                        task=args.task,
-                        sensor_noise=args.sensor_noise,
-                        seconds=args.seconds,
-                        latency_range=args.latency_range,
-                        noise_scale=args.noise_scale,
-                        torque_range=args.torque_range,
-                        jitter_scale=args.jitter_scale,
-                        speed_torque=args.speed_torque,
-                        deadband_deg=args.deadband,
-                        backlash_deg=args.backlash,
-                        armature=args.armature,
-                        roll_torque_nm=args.roll_torque)
+        return make_gym(task=args.task, seconds=args.seconds, **env_opts)
 
     raw_vec = (SubprocVecEnv([make] * args.n_envs) if args.n_envs > 1
                else DummyVecEnv([make]))
@@ -329,13 +349,18 @@ def main():
     model.save(str(args.out))
     vec.save(str(args.out) + ".vecnorm.pkl")
 
-    metrics = evaluate(model, vec, torque_nm=args.torque, seconds=args.seconds,
-                       task=args.task)
+    # Eval mirrors training: same env options, randomized starts, same seed.
+    metrics = evaluate(model, vec, seconds=args.seconds, task=args.task,
+                       randomize=True, seed=args.seed, **env_opts)
     print(json.dumps(metrics, indent=2))
     args.out.with_suffix(".metrics.json").write_text(json.dumps(metrics, indent=2))
 
     export_mlp(model, args.out.with_suffix(".mlp.json"),
                meta={"torque_nm": args.torque, "task": args.task,
+                     "seconds": args.seconds,
+                     # Record the full env so a later replay/benchmark can
+                     # reproduce the model this policy was trained on.
+                     "env_options": env_opts,
                      "metrics": metrics},
                obs_mean=vec.obs_rms.mean,
                obs_std=np.sqrt(vec.obs_rms.var + 1e-8))
