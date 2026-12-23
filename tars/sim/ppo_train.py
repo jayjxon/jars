@@ -27,7 +27,7 @@ from tars_sim import CTRL_HZ, TarsEnv  # noqa: E402
 def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
              latency_range=None, noise_scale=1.0, torque_range=None,
              jitter_scale=1.0, speed_torque=False, deadband_deg=0.0,
-             backlash_deg=0.0, armature=None):
+             backlash_deg=0.0, armature=None, roll_torque_nm=None):
     import gymnasium as gym
     from gymnasium import spaces
 
@@ -43,7 +43,8 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
                                jitter_scale=jitter_scale,
                                speed_torque=speed_torque,
                                deadband_deg=deadband_deg,
-                               backlash_deg=backlash_deg, armature=armature)
+                               backlash_deg=backlash_deg, armature=armature,
+                               roll_torque_nm=roll_torque_nm)
             self.observation_space = spaces.Box(
                 -np.inf, np.inf, (self.env.obs_dim,), np.float32)
             self.action_space = spaces.Box(
@@ -199,6 +200,8 @@ def main():
                     help="servo gear backlash in degrees")
     ap.add_argument("--armature", type=float, default=None,
                     help="reflected rotor inertia per joint in kg m^2")
+    ap.add_argument("--roll-torque", type=float, default=None,
+                    help="override only the two hip-roll servos' torque in Nm")
     ap.add_argument("--gSDE", action="store_true",
                     help="generalized state-dependent exploration "
                          "(use_sde=True, sde_sample_freq=4, log_std_init=-2)")
@@ -274,7 +277,8 @@ def main():
                         speed_torque=args.speed_torque,
                         deadband_deg=args.deadband,
                         backlash_deg=args.backlash,
-                        armature=args.armature)
+                        armature=args.armature,
+                        roll_torque_nm=args.roll_torque)
 
     raw_vec = (SubprocVecEnv([make] * args.n_envs) if args.n_envs > 1
                else DummyVecEnv([make]))
