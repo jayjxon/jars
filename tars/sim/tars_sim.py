@@ -35,14 +35,83 @@ JOINT_NAMES = ("lift_l", "lift_r", "swing_l", "swing_r", "roll_l", "roll_r")
 _MODEL_CACHE: dict = {}
 
 
+# ------------------------------------------------------------- attitude math
+def _rot_xyz(roll: float, pitch: float, yaw: float) -> np.ndarray:
+    """World-from-body rotation R = Rz(yaw) @ Ry(pitch) @ Rx(roll)."""
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    return np.array([
+        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+        [-sp,     cp * sr,                cp * cr],
+    ])
+
+
+def _mat_to_quat(R: np.ndarray) -> np.ndarray:
+    """Rotation matrix -> MuJoCo quaternion (w, x, y, z)."""
+    t = float(np.trace(R))
+    if t > 0.0:
+        s = math.sqrt(t + 1.0) * 2
+        q = (0.25 * s, (R[2, 1] - R[1, 2]) / s,
+             (R[0, 2] - R[2, 0]) / s, (R[1, 0] - R[0, 1]) / s)
+    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = math.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2
+        q = ((R[2, 1] - R[1, 2]) / s, 0.25 * s,
+             (R[0, 1] + R[1, 0]) / s, (R[0, 2] + R[2, 0]) / s)
+    elif R[1, 1] > R[2, 2]:
+        s = math.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2
+        q = ((R[0, 2] - R[2, 0]) / s, (R[0, 1] + R[1, 0]) / s,
+             0.25 * s, (R[1, 2] + R[2, 1]) / s)
+    else:
+        s = math.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2
+        q = ((R[1, 0] - R[0, 1]) / s, (R[0, 2] + R[2, 0]) / s,
+             (R[1, 2] + R[2, 1]) / s, 0.25 * s)
+    return np.array(q, dtype=np.float64)
+
+
+def _battery_xml(xml: Path, battery_kg: float) -> str:
+    """Model XML with only the element named 'battery' re-massed.
+
+    tars.xml mounts the pack as a geom inside the torso, so editing body_mass
+    after compilation would leave its inertia and centre of mass stale.
+    Recompiling patched XML lets MuJoCo recompute both exactly.
+    """
+    import xml.etree.ElementTree as ET
+    root = ET.parse(xml).getroot()
+    target = next((e for e in root.iter() if e.get("name") == "battery"), None)
+    if target is None:
+        raise ValueError(f"no element named 'battery' in {xml}")
+    if target.get("mass") is not None:
+        target.set("mass", repr(float(battery_kg)))
+    else:  # a battery body: split the mass across its geoms by current share
+        geoms = list(target.iter("geom"))
+        cur = sum(float(g.get("mass", 0.0)) for g in geoms)
+        if not geoms or cur <= 0:
+            raise ValueError("battery body has no massed geoms to rescale")
+        for g in geoms:
+            g.set("mass",
+                  repr(float(battery_kg) * float(g.get("mass", 0.0)) / cur))
+    return ET.tostring(root, encoding="unicode")
+
+
 def _load_model(xml: Path, wide: bool, mass_kg: float | None = None,
                 torque_nm: float | None = None,
                 timestep: float | None = None,
-                roll_torque_nm: float | None = None) -> mujoco.MjModel:
+                roll_torque_nm: float | None = None,
+                battery_kg: float | None = None) -> mujoco.MjModel:
     """Compile each (xml, wide, mass, torque, timestep) combination once."""
-    key = (str(xml), wide, mass_kg, torque_nm, timestep, roll_torque_nm)
+    if mass_kg is not None and battery_kg is not None:
+        raise ValueError("mass_kg scales every body; use battery_kg alone to "
+                         "change just the pack")
+    key = (str(xml), wide, mass_kg, torque_nm, timestep, roll_torque_nm,
+           battery_kg)
     if key not in _MODEL_CACHE:
-        model = mujoco.MjModel.from_xml_path(str(xml))
+        if battery_kg is not None:
+            model = mujoco.MjModel.from_xml_string(
+                _battery_xml(xml, battery_kg))
+        else:
+            model = mujoco.MjModel.from_xml_path(str(xml))
         if timestep:
             model.opt.timestep = timestep
         if wide:  # v2 joint: let the legs rotate like the movie segments
@@ -70,9 +139,10 @@ class TarsSim:
     def __init__(self, xml: Path = XML, wide: bool = False,
                  mass_kg: float | None = None, torque_nm: float | None = None,
                  timestep: float | None = None,
-                 roll_torque_nm: float | None = None):
+                 roll_torque_nm: float | None = None,
+                 battery_kg: float | None = None):
         self.model = _load_model(xml, wide, mass_kg, torque_nm, timestep,
-                                 roll_torque_nm)
+                                 roll_torque_nm, battery_kg)
         self.data = mujoco.MjData(self.model)
         self.wide = wide
         self.torso_id = self.model.body("torso").id
@@ -167,12 +237,15 @@ class TarsSim:
             dtype=np.float32,
         )
 
+    def up(self) -> float:
+        """World z component of the torso's body z axis (1 upright, 0 on its
+        side, -1 fully inverted) - the attitude the IMU actually reports."""
+        return float(self.data.xmat[self.torso_id].reshape(3, 3)[2, 2])
+
     def fallen(self, pose=None) -> bool:
         """Upright test on the torso's world up-axis - catches roll-over too."""
         pos, pitch = pose or self.pose()
-        R = self.data.xmat[self.torso_id].reshape(3, 3)
-        upright = float(R[2, 2])          # world z component of the body z axis
-        return pos[2] < 0.13 or upright < 0.5
+        return pos[2] < 0.13 or self.up() < 0.5
 
     def power(self) -> float:
         """Instantaneous mechanical actuator power (W) - an energy proxy."""
@@ -283,9 +356,14 @@ def run_scripted(duration: float, freq: float, amp: float, lift: float,
 class TarsEnv:
     """Minimal Gym-style env (no gym dependency) for training a walking policy.
 
-    obs:  [torso_dz, pitch, pitch_rate, 6 joint pos, 6 joint vel, 3 root vel,
-           sin/cos gait clock]
+    obs:  [torso_dz, pitch, pitch_rate, roll, roll_rate, 6 joint pos,
+           6 joint vel, 3 root vel, contacts?, sin/cos clock]
     act:  6 continuous values in [-1, 1] -> lift/swing/roll targets
+
+    task="getup" starts from a random fallen attitude and rewards turning the
+    torso up-axis toward +z. Its observation drops contacts and root linear
+    velocity (the real robot has neither sensor), so it is what the IMU,
+    encoders and commanded joints can actually measure.
     """
 
     def __init__(self, max_steps: int = 2000, seed: int = 0, task: str = "walk",
@@ -293,9 +371,12 @@ class TarsEnv:
                  mass_kg: float | None = None, torque_nm: float | None = None,
                  reward_preset: str = "v1", obs_feedback: str = "measured",
                  obs_features: str = "full",
-                 roll_torque_nm: float | None = None):
+                 roll_torque_nm: float | None = None,
+                 battery_kg: float | None = None,
+                 upright_steps: int = 5, fallen_max_up: float = 0.3):
         self.sim = TarsSim(mass_kg=mass_kg, torque_nm=torque_nm,
-                           roll_torque_nm=roll_torque_nm)
+                           roll_torque_nm=roll_torque_nm,
+                           battery_kg=battery_kg)
         self.max_steps = max_steps
         self.n_steps = 0
         self.task = task
@@ -306,9 +387,20 @@ class TarsEnv:
         self.obs_features = obs_features
         self._last_action = np.zeros(6)
         self._last_ctrl = np.zeros(6)
+        # getup: upright counts as up-axis > 0.9 for this many steps in a row
+        self.upright_steps = upright_steps
+        self.upright_up = 0.9
+        self.fallen_max_up = fallen_max_up
+        self._last_up = 0.0
+        self._last_z = 0.0
+        self._upright_count = 0
+        self.init_up = 0.0
+        self.init_roll = 0.0
+        self.init_pitch = 0.0
         roll = 2 if obs_features in ("roll", "full") else 0
-        contact = 2 if obs_features == "full" else 0
-        self.obs_dim = 20 + roll + contact   # state + optional + clock
+        contact = 2 if (obs_features == "full" and task != "getup") else 0
+        root_vel = 0 if task == "getup" else 3
+        self.obs_dim = 17 + root_vel + roll + contact   # state + optional + clock
         self.act_dim = 6
         self.rng = np.random.default_rng(seed)
         self.noise_rng = np.random.default_rng(0)
@@ -316,11 +408,15 @@ class TarsEnv:
 
     def reset(self, randomize: bool = False, rng=None):
         """Reset; with randomize, add manufacturing-tolerance noise so the
-        policy can't overfit to one exact initial state."""
+        policy can't overfit to one exact initial state. task="getup" always
+        starts from a random fallen attitude, drawn deterministically from
+        the seeded rng."""
         self.n_steps = 0
         self.sim.reset()
         r = rng or self.rng
-        if randomize:
+        if self.task == "getup":
+            self._reset_fallen(r)
+        elif randomize:
             d = self.sim.data
             for name in ("swing_l", "swing_r"):
                 d.qpos[self.sim._qpos[name]] += r.uniform(-0.03, 0.03)
@@ -335,6 +431,44 @@ class TarsEnv:
         self.noise_rng = np.random.default_rng(int(r.integers(0, 2**31)))
         self.gyro_bias = self.noise_rng.normal(0, 0.005)
         return self.obs()
+
+    def _reset_fallen(self, rng):
+        """Put the robot in a random fallen attitude and let it settle.
+
+        Attitude: roll/pitch/yaw uniform, keeping only poses whose torso
+        up-axis dot world-z stays within +-fallen_max_up (>= ~72 deg from
+        vertical) - face up, face down and both sides, in all four roll/pitch
+        quadrants, without balancing on its head. Torso height is low, every
+        joint is uniform within its range, all velocities are zero. One
+        physics step settles the initial contacts.
+        """
+        model, d = self.sim.model, self.sim.data
+        for _ in range(1000):
+            roll = rng.uniform(-math.pi, math.pi)
+            pitch = rng.uniform(-math.pi, math.pi)
+            yaw = rng.uniform(-math.pi, math.pi)
+            R = _rot_xyz(roll, pitch, yaw)
+            if abs(R[2, 2]) <= self.fallen_max_up:
+                break
+        d.qpos[:3] = [rng.uniform(-0.05, 0.05), rng.uniform(-0.05, 0.05),
+                      rng.uniform(0.08, 0.12)]
+        d.qpos[3:7] = _mat_to_quat(R)
+        for n in JOINT_NAMES:
+            lo, hi = model.jnt_range[model.joint(n).id]
+            d.qpos[self.sim._qpos[n]] = rng.uniform(lo, hi)
+        d.qvel[:] = 0.0
+        d.ctrl[:] = 0.0
+        mujoco.mj_forward(model, d)
+        mujoco.mj_step(model, d)        # settle one physics step
+        mujoco.mj_forward(model, d)
+        self._last_up = self.sim.up()
+        self._last_z = float(d.xpos[self.sim.torso_id][2])
+        self._upright_count = 0
+        self._last_action = np.zeros(6)
+        self._last_ctrl = np.zeros(6)
+        self.init_up = self._last_up
+        self.init_roll = roll
+        self.init_pitch = pitch
 
     def obs(self, pose=None) -> np.ndarray:
         base = self.sim.obs(pose).astype(np.float64)
@@ -352,12 +486,15 @@ class TarsEnv:
             # no encoders: the policy only knows what it asked for
             base[5:11] = self._last_ctrl
             base[11:20] = 0.0
+        if self.task == "getup":
+            # no root linear-velocity sensor on the real robot
+            base = np.delete(base, [17, 18, 19])
         if self.obs_features not in ("roll", "full"):
             base = np.delete(base, [3, 4])   # drop roll, roll rate
         phase = 2.0 * np.pi * 1.0 * self.n_steps / CTRL_HZ   # 1 Hz clock
         clock = np.array([np.sin(phase), np.cos(phase)])
         parts = [base]
-        if self.obs_features == "full":
+        if self.obs_features == "full" and self.task != "getup":
             cl, cr = self.sim.contacts()
             parts.append(np.array([float(cl), float(cr)]))
         parts.append(clock)
@@ -385,7 +522,10 @@ class TarsEnv:
         else:
             fwd_w, alive, fall_pen, smooth_w = 2000.0, 0.1, 50.0, 0.0
         jerk = float(np.abs(a - self._last_action).sum()) if smooth_w else 0.0
+        action_delta = float(np.abs(a - self._last_action).sum())
         self._last_action = a.copy()
+        if self.task == "getup":
+            return self._getup_step(a, pose, action_delta)
         if self.task == "turn":
             dyaw = math.atan2(math.sin(self.sim.yaw() - yaw0),
                               math.cos(self.sim.yaw() - yaw0))
@@ -410,6 +550,38 @@ class TarsEnv:
             reward -= fall_pen     # falling is not a locomotion strategy
         done = fell or self.n_steps >= self.max_steps
         info = {"x": float(pos[0]), "z": float(pos[2]), "pitch": float(pitch)}
+        return self.obs(pose), float(reward), done, info
+
+    def _getup_step(self, a: np.ndarray, pose, action_delta: float):
+        """Self-righting reward: up-axis progress, height, then a success stop.
+
+        Dense terms are potential differences (they telescope to the final
+        state), so holding still earns nothing while standing up earns the
+        whole potential. Success is up-axis > 0.9 for upright_steps in a row,
+        reported in info separately from the return.
+        """
+        pos, pitch = pose
+        up = self.sim.up()
+        reward = (
+            5.0 * (up - self._last_up)          # progress toward upright
+            + 1.0 * up                          # sustained uprightness
+            + 2.0 * (pos[2] - self._last_z)      # progress toward standing height
+            - 0.0005 * self.sim.power()          # energy proxy
+            - 0.02 * action_delta               # wild motion
+            - 0.02 * float(np.abs(a).sum())      # action magnitude
+            + 0.1                               # alive
+        )
+        self._last_up = up
+        self._last_z = float(pos[2])
+        self._upright_count = self._upright_count + 1 if up > self.upright_up else 0
+        success = self._upright_count >= self.upright_steps
+        if success:
+            reward += 10.0
+        done = success or self.n_steps >= self.max_steps
+        info = {"x": float(pos[0]), "z": float(pos[2]), "pitch": float(pitch),
+                "up": up, "success": success,
+                "time_to_upright": (self.n_steps / CTRL_HZ) if success else None,
+                "servo_load": self.sim.servo_load()}
         return self.obs(pose), float(reward), done, info
 
 
@@ -544,7 +716,8 @@ def run_catch(duration: float = 12.0) -> dict:
 # ---------------------------------------------------------------- policy
 def run_policy(policy_path: Path, duration: float = 10.0,
                mass_kg: float | None = None,
-               torque_nm: float | None = None) -> dict:
+               torque_nm: float | None = None,
+               battery_kg: float | None = None) -> dict:
     """Replay a policy trained by train_policy.py or ppo_train.py.
 
     mass_kg / torque_nm must match the values the policy was trained with
@@ -556,7 +729,7 @@ def run_policy(policy_path: Path, duration: float = 10.0,
     env = TarsEnv(max_steps=int(duration * CTRL_HZ), task=task,
                   sensor_noise=data.get("sensor_noise", False),
                   obs_features=data.get("obs_features", "full"),
-                  mass_kg=mass_kg, torque_nm=torque_nm)
+                  mass_kg=mass_kg, torque_nm=torque_nm, battery_kg=battery_kg)
 
     mlp = None
     if data.get("kind") == "mlp":
@@ -579,6 +752,7 @@ def run_policy(policy_path: Path, duration: float = 10.0,
     sl, sr, ll, lr = [], [], [], []
     rl, rr = [], []
     cl_, cr_, loads = [], [], []
+    info: dict = {}
     for _ in range(int(duration * CTRL_HZ)):
         if mlp is not None:
             x = obs.astype(np.float64)
@@ -599,7 +773,7 @@ def run_policy(policy_path: Path, duration: float = 10.0,
                 action = np.clip(A[b * act:(b + 1) * act] @ x, -1.0, 1.0)
             else:
                 action = np.clip(A @ x, -1.0, 1.0)
-        obs, _, done, _ = env.step(action)
+        obs, _, done, info = env.step(action)
         pos, pitch = env.sim.pose()
         xs.append(pos[0] - x0)
         zs.append(pos[2])
@@ -619,7 +793,7 @@ def run_policy(policy_path: Path, duration: float = 10.0,
 
     elapsed = len(xs) / CTRL_HZ
     load_arr = np.asarray(loads) if loads else np.zeros(1)
-    return {
+    out = {
         "duration_s": round(elapsed, 2),
         "distance_m": round(xs[-1], 3) if xs else 0.0,
         "avg_speed_m_s": round(xs[-1] / elapsed, 3) if xs and elapsed else 0.0,
@@ -634,6 +808,11 @@ def run_policy(policy_path: Path, duration: float = 10.0,
                   "rl": rl, "rr": rr, "cl": cl_, "cr": cr_,
                   "load": [round(v, 3) for v in loads]},
     }
+    if task == "getup":
+        out["success"] = bool(info.get("success"))
+        out["final_up"] = round(float(info.get("up", 0.0)), 3)
+        out["time_to_upright_s"] = info.get("time_to_upright")
+    return out
 
 
 # ---------------------------------------------------------------- capabilities
@@ -742,6 +921,8 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--mass", type=float, default=None,
                     help="override total mass in kg (match the training run)")
+    ap.add_argument("--battery", type=float, default=None,
+                    help="override only the battery pack mass in kg")
     ap.add_argument("--torque", type=float, default=None,
                     help="override servo torque limit in Nm (match the training run)")
     ap.add_argument("--target", type=float, default=None,
@@ -765,7 +946,8 @@ def main():
         out = run_catch(args.duration)
     elif args.policy:
         out = run_policy(args.policy, args.duration,
-                         mass_kg=args.mass, torque_nm=args.torque)
+                         mass_kg=args.mass, torque_nm=args.torque,
+                         battery_kg=args.battery)
     else:
         out = run_scripted(args.duration, args.freq, args.amp, args.lift,
                            args.balance, args.seed, wide=args.wide,

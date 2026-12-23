@@ -32,7 +32,8 @@ import wave
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "brain"))
-from tars_persona import SYSTEM_PROMPT  # noqa: E402
+from personality import get_personality  # noqa: E402
+from tars_persona import build_system_prompt  # noqa: E402
 from tars_tools import dispatch, gemini_tools, make_robot  # noqa: E402
 
 API_KEY = os.environ.get("GEMINI_API_KEY", "")
@@ -48,7 +49,6 @@ MOCK_LINES = [
     "That plan has a 40% chance of working. I rounded up.",
     "I've run the numbers. The numbers are rude.",
     "Doing it now. Try to look impressed.",
-    "Humor setting is at 75%. You've been warned.",
 ]
 
 # Lazily built singletons: one TLS connection, one tool declaration set.
@@ -123,7 +123,7 @@ def text_chat(prompt: str, model: str = MODEL, history: list | None = None,
     text = ""
     for _ in range(5):
         body = {
-            "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+            "systemInstruction": {"parts": [{"text": build_system_prompt()}]},
             "contents": contents,
             "generationConfig": {"temperature": 0.9, "maxOutputTokens": 200},
         }
@@ -177,7 +177,7 @@ async def live_stream(in_wav: Path, out_wav: Path, model: str = LIVE_MODEL,
             "setup": {
                 "model": f"models/{model}",
                 "generationConfig": {"responseModalities": ["AUDIO"]},
-                "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                "systemInstruction": {"parts": [{"text": build_system_prompt()}]},
                 "tools": _tools(),
             }
         }))
@@ -280,8 +280,9 @@ def mock_reply(prompt: str, robot=None, display=None) -> str:
         return "It's on the screen."
     if re.search(r"\b(hi|hello)\b", lower):
         display.show("HELLO.", "neutral")
-        return "Hello. TARS online. Humor setting 75 percent."
-    return random.choice(MOCK_LINES)
+        return f"Hello. TARS online. Humor {get_personality().humor} percent."
+    return random.choice(MOCK_LINES + [
+        f"Humor setting is at {get_personality().humor} percent. You've been warned."])
 
 
 # ------------------------------------------------------------------ main

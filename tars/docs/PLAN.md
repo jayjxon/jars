@@ -121,7 +121,7 @@ stance control and self-righting all need. Weight and power numbers are in
 - [ ] Gemini text mode, then Live mode
 - [ ] Tool layer: `walk`, `stop`, `set_pose`, `set_lift`, `set_face`, `get_status`
 - [ ] MCP server so other clients can drive the robot
-- [ ] TARS persona + humor setting
+- [x] TARS persona + humor/honesty/discretion dials (`brain/personality.py`)
 - [ ] Face display (text/braille, eye slots)
 - [ ] Voice DSP chain (see PLAN notes below)
 

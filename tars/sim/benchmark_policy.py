@@ -66,14 +66,14 @@ def make_act_fn(data: dict, env: TarsEnv):
 
 def benchmark(path: Path, episodes: int, duration: float, seed0: int,
               mass_kg=None, torque_nm=None, roll_torque_nm=None,
-              noise: bool = True) -> dict:
+              battery_kg=None, noise: bool = True) -> dict:
     data = json.loads(Path(path).read_text())
     task = data.get("task", "walk")
     env = TarsEnv(max_steps=int(duration * CTRL_HZ), task=task,
                   sensor_noise=noise,
                   obs_features=data.get("obs_features", "full"),
                   mass_kg=mass_kg, torque_nm=torque_nm,
-                  roll_torque_nm=roll_torque_nm)
+                  roll_torque_nm=roll_torque_nm, battery_kg=battery_kg)
     act = make_act_fn(data, env)
 
     dists, speeds, survived, loads = [], [], [], []
@@ -111,6 +111,8 @@ def main():
     ap.add_argument("--duration", type=float, default=8.0)
     ap.add_argument("--seed", type=int, default=1000)
     ap.add_argument("--mass", type=float, default=None)
+    ap.add_argument("--battery", type=float, default=None,
+                    help="override only the battery pack mass in kg")
     ap.add_argument("--torque", type=float, default=None)
     ap.add_argument("--roll-torque", type=float, default=None)
     ap.add_argument("--no-noise", action="store_true",
@@ -123,6 +125,7 @@ def main():
         row = benchmark(p, args.episodes, args.duration, args.seed,
                         mass_kg=args.mass, torque_nm=args.torque,
                         roll_torque_nm=args.roll_torque,
+                        battery_kg=args.battery,
                         noise=not args.no_noise)
         rows.append(row)
         print(f"{row['policy']:34s} survive {row['survival_pct']:5.1f}%  "

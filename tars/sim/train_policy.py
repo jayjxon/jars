@@ -87,20 +87,34 @@ def obs_stats(env, episodes, steps, rng):
 
 
 def evaluate(env, A, mean, std, steps, episodes=3, bins=1):
-    """Same perturbation sequence every call, so scores are comparable."""
+    """Same perturbation sequence every call, so scores are comparable.
+
+    Returns (metric, success/survival rate, speed or time-to-upright).
+    For getup the metric is the final up-axis, the rate is the success rate
+    and the third value is the mean time to upright over successful episodes.
+    """
     rng = np.random.default_rng(1234)
-    turn = getattr(env, "task", "walk") == "turn"
-    metrics, survived, speeds = [], [], []
+    task = getattr(env, "task", "walk")
+    turn = task == "turn"
+    getup = task == "getup"
+    metrics, survived, speeds, times = [], [], [], []
     for _ in range(episodes):
         obs = env.reset(randomize=env.randomize, rng=rng)
         x0 = env.sim.pose()[0][0]
         yaw0 = env.sim.yaw()
         elapsed = 0
+        info: dict = {}
         for k in range(steps):
-            obs, _, done, _ = env.step(policy_action(A, mean, std, obs, bins))
+            obs, _, done, info = env.step(policy_action(A, mean, std, obs, bins))
             elapsed = k + 1
             if done:
                 break
+        if getup:
+            metrics.append(float(info.get("up", 0.0)))
+            survived.append(1.0 if info.get("success") else 0.0)
+            if info.get("success"):
+                times.append(elapsed / CTRL_HZ)
+            continue
         if turn:
             m = math.degrees(math.atan2(math.sin(env.sim.yaw() - yaw0),
                                        math.cos(env.sim.yaw() - yaw0)))
@@ -109,7 +123,9 @@ def evaluate(env, A, mean, std, steps, episodes=3, bins=1):
         metrics.append(m)
         survived.append(not env.sim.fallen())
         speeds.append(m / (elapsed / CTRL_HZ))
-    return float(np.mean(metrics)), float(np.mean(survived)), float(np.mean(speeds))
+    speed = float(np.mean(times)) if getup and times else (
+        0.0 if getup else float(np.mean(speeds)))
+    return float(np.mean(metrics)), float(np.mean(survived)), speed
 
 
 def export_header(path, A, mean, std):
@@ -138,8 +154,9 @@ def main():
     ap.add_argument("--step", type=float, default=0.02, help="learning rate")
     ap.add_argument("--noise", type=float, default=0.03, help="exploration noise")
     ap.add_argument("--seconds", type=float, default=6.0, help="episode length")
-    ap.add_argument("--task", choices=["walk", "turn"], default="walk",
-                    help="reward: forward distance or yaw change")
+    ap.add_argument("--task", choices=["walk", "turn", "getup"], default="walk",
+                    help="reward: forward distance, yaw change, or self-right "
+                         "from a random fallen pose")
     ap.add_argument("--sensor-noise", action="store_true",
                     help="IMU bias drift + white noise on observations")
     ap.add_argument("--no-randomize", action="store_true",
@@ -163,6 +180,10 @@ def main():
     ap.add_argument("--obs", choices=["basic", "roll", "full"], default="full",
                     help="observation set: basic=state only, roll adds it, full adds contacts")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--resume", action="store_true",
+                    help="continue from <out>.ckpt.json (policy, best policy, RNG state)")
+    ap.add_argument("--ckpt-every", type=int, default=25,
+                    help="save a checkpoint every N iterations")
     ap.add_argument("--out", type=Path, default=HERE / "policies" / "forward_ars.json")
     ap.add_argument("--header", type=Path, default=None,
                     help="also export a C header for the firmware")
@@ -178,19 +199,34 @@ def main():
                   obs_features=args.obs,
                   roll_torque_nm=args.roll_torque,
                   obs_feedback="commanded" if args.no_feedback else "measured")
-    unit = "deg" if args.task == "turn" else "m"
+    unit = "deg" if args.task == "turn" else ("up" if args.task == "getup" else "m")
 
-    mean, std = obs_stats(env, episodes=4, steps=steps, rng=rng)
     bins = max(1, args.policy_bins)
-    A = np.zeros((env.act_dim * bins, env.obs_dim))
-    if args.init:
-        prev = json.loads(Path(args.init).read_text())
-        A_prev = np.array(prev["A"])
-        rows = min(A.shape[0], A_prev.shape[0])
-        cols = min(A.shape[1], A_prev.shape[1])
-        A[:rows, :cols] = A_prev[:rows, :cols]
-        print(f"warm start from {args.init} ({rows}x{cols})", flush=True)
-    best_A, best_key = A.copy(), (-1.0, -1e9)   # (survival rate, distance)
+    ckpt_path = args.out.with_suffix(".ckpt.json")
+    start_it = 0
+    if args.resume and ckpt_path.exists():
+        ck = json.loads(ckpt_path.read_text())
+        A = np.array(ck["A"])
+        mean, std = np.array(ck["mean"]), np.array(ck["std"])
+        best_A = np.array(ck["best_A"])
+        best_key = tuple(ck["best_key"])
+        start_it = int(ck["iteration"]) + 1
+        if "rng_state" in ck:
+            rng.bit_generator.state = ck["rng_state"]
+        print(f"resumed {ckpt_path} at iteration {start_it}", flush=True)
+    else:
+        if args.resume:
+            print(f"no checkpoint at {ckpt_path}; starting fresh", flush=True)
+        mean, std = obs_stats(env, episodes=4, steps=steps, rng=rng)
+        A = np.zeros((env.act_dim * bins, env.obs_dim))
+        if args.init:
+            prev = json.loads(Path(args.init).read_text())
+            A_prev = np.array(prev["A"])
+            rows = min(A.shape[0], A_prev.shape[0])
+            cols = min(A.shape[1], A_prev.shape[1])
+            A[:rows, :cols] = A_prev[:rows, :cols]
+            print(f"warm start from {args.init} ({rows}x{cols})", flush=True)
+        best_A, best_key = A.copy(), (-1.0, -1e9)   # (survival rate, distance)
 
     cfg = {"steps": steps, "task": args.task, "sensor_noise": args.sensor_noise,
            "randomize": not args.no_randomize, "mass": args.mass,
@@ -201,7 +237,7 @@ def main():
                                 initializer=_init_worker, initargs=(cfg,))
             if args.workers > 1 else None)
 
-    for it in range(args.iterations):
+    for it in range(start_it, args.iterations):
         deltas = [rng.standard_normal(A.shape) for _ in range(args.directions)]
         if pool:
             jobs = []
@@ -236,12 +272,29 @@ def main():
             key = (surv, dist)
             if key > best_key:
                 best_key, best_A = key, A.copy()
-            print(f"iter {it:3d}  train {mean_score:8.2f}  "
-                  f"eval {dist:7.2f} {unit}  {speed:6.2f} {unit}/s  survived {surv:.0%}",
-                  flush=True)
+            if args.task == "getup":
+                print(f"iter {it:3d}  train {mean_score:8.2f}  "
+                      f"eval up {dist:5.2f}  success {surv:.0%}  "
+                      f"time {speed:5.2f} s", flush=True)
+            else:
+                print(f"iter {it:3d}  train {mean_score:8.2f}  "
+                      f"eval {dist:7.2f} {unit}  {speed:6.2f} {unit}/s  survived {surv:.0%}",
+                      flush=True)
+
+        if (it + 1) % args.ckpt_every == 0 or it == args.iterations - 1:
+            ckpt_path.write_text(json.dumps({
+                "iteration": it, "A": A.tolist(), "mean": mean.tolist(),
+                "std": std.tolist(), "best_A": best_A.tolist(),
+                "best_key": list(best_key), "rng_state": rng.bit_generator.state,
+            }, indent=2))
+            print(f"checkpoint {ckpt_path}", flush=True)
 
     dist, surv, speed = evaluate(env, best_A, mean, std, steps, episodes=5, bins=bins)
-    print(f"\nbest policy: {dist:.2f} {unit} at {speed:.2f} {unit}/s, survived {surv:.0%}")
+    if args.task == "getup":
+        print(f"\nbest policy: up {dist:.2f}, success {surv:.0%}, "
+              f"time to upright {speed:.2f} s")
+    else:
+        print(f"\nbest policy: {dist:.2f} {unit} at {speed:.2f} {unit}/s, survived {surv:.0%}")
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps({
@@ -251,6 +304,8 @@ def main():
         "obs_features": args.obs,
         "A": best_A.tolist(), "mean": mean.tolist(), "std": std.tolist(),
         "eval_distance_m": dist, "eval_speed_m_s": speed, "eval_survived": surv,
+        **({"eval_success": surv, "upright_steps": env.upright_steps}
+           if args.task == "getup" else {}),
     }, indent=2))
     print(f"saved {args.out}")
 

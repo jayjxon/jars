@@ -16,8 +16,9 @@ tars/
 │   ├── visualize.py      render a run to mp4 (2D side view from joint states)
 │   └── policies/         trained policies
 ├── brain/
-│   ├── tars_persona.py   prompt + humor setting
-│   ├── tars_tools.py     tool registry: walk/stop/pose/lift/face/status
+│   ├── tars_persona.py   TARS voice + prompt composition
+│   ├── personality.py    humor/honesty/discretion dials (0-100)
+│   ├── tars_tools.py     tool registry: walk/stop/pose/lift/face/status/personality
 │   ├── gemini_live.py    Gemini text + Live audio bridge, with mock mode
 │   └── ambient_gate.py   eavesdrop-and-decide gate (cooldown, rules or Gemini)
 ├── mcp/
@@ -72,6 +73,7 @@ python tars/brain/ambient_gate.py --transcript /dev/stdin --mock
 | `set_face` | text + mood on the screen |
 | `flourish` | idle gestures: shimmy, wave, tap, salute, lean, stretch |
 | `get_status` | battery/tilt/walking state |
+| `set_personality` | change humor/honesty/discretion at runtime |
 
 The same registry is converted to Gemini `functionDeclarations` (for the
 REST and Live APIs) and to MCP tools. So you can point any MCP client at the
@@ -91,6 +93,29 @@ robot:
 
 (drop that in an `opencode.json`; `mcp/mcp.json` has the generic
 Claude-Desktop-style form)
+
+## Personality dials
+
+TARS has three dials, each 0-100, defaulting to the movie setting:
+
+| Dial | Default | Low | High |
+|---|---|---|---|
+| `humor` | 75 | straight, no asides | deadpan asides, absurd understatement |
+| `honesty` | 100 | diplomatic, softened | blunt - names the bad idea and the odds |
+| `discretion` | 50 | volunteers context freely | guarded, answers only what was asked |
+
+They are rendered into the system prompt on every turn, so changing one takes
+effect on the next reply:
+
+```bash
+python tars/brain/personality.py                       # humor 75% | honesty 100% | discretion 50%
+python tars/brain/personality.py humor=40 --prompt     # show the composed prompt
+python tars/brain/tars_tools.py set-personality humor=40 discretion=80
+python tars/brain/tars_tools.py personality
+```
+
+Gemini can also change them itself through the `set_personality` tool when the
+crew asks. Tests: `python -m unittest discover -s tars/brain -p 'test_*.py'`.
 
 ## Design in one paragraph
 

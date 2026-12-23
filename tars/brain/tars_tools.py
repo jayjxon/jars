@@ -14,6 +14,8 @@ Try it without any AI in the loop:
 
     python tars/brain/tars_tools.py walk forward --duration 2
     python tars/brain/tars_tools.py face "HELLO, CREW." --mood humorous
+    python tars/brain/tars_tools.py personality
+    python tars/brain/tars_tools.py set-personality humor=40 discretion=80
     python tars/brain/tars_tools.py status
 """
 
@@ -25,6 +27,8 @@ import math
 import sys
 import threading
 from dataclasses import dataclass, field
+
+from personality import DIAL_NAMES, get_personality, set_dials
 
 
 # ------------------------------------------------------------------ limits
@@ -163,6 +167,21 @@ TOOLS = [
         "description": "Read battery, tilt, walking state and last command.",
         "parameters": {"type": "object", "properties": {}},
     },
+    {
+        "name": "set_personality",
+        "description": "Change the humor, honesty or discretion dials (each 0-100) and return the new values. Use only when the crew asks to adjust TARS's settings.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "humor": {"type": "integer", "minimum": 0, "maximum": 100,
+                          "description": "0 is dead serious, 100 is maximum deadpan."},
+                "honesty": {"type": "integer", "minimum": 0, "maximum": 100,
+                            "description": "0 is diplomatic, 100 is blunt."},
+                "discretion": {"type": "integer", "minimum": 0, "maximum": 100,
+                               "description": "0 volunteers everything, 100 is guarded."},
+            },
+        },
+    },
 ]
 
 
@@ -293,6 +312,16 @@ def dispatch(name: str, args: dict, robot: RobotLink, display: Display) -> dict:
         return robot.flourish(args["gesture"])
     if name == "get_status":
         return robot.status()
+    if name == "set_personality":
+        unknown = set(args) - set(DIAL_NAMES)
+        if unknown:
+            return {"ok": False,
+                    "error": f"unknown dial(s): {', '.join(sorted(unknown))}"}
+        try:
+            p = set_dials(**{k: v for k, v in args.items() if k in DIAL_NAMES})
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, "personality": p.as_dict(), "summary": p.describe()}
     return {"ok": False, "error": f"unknown tool {name}"}
 
 
@@ -330,7 +359,8 @@ def mcp_tools() -> list:
 def main():
     ap = argparse.ArgumentParser(description="Try TARS tools without an AI")
     ap.add_argument("command",
-                    choices=["walk", "stop", "pose", "lift", "roll", "face", "flourish", "status"])
+                    choices=["walk", "stop", "pose", "lift", "roll", "face", "flourish",
+                             "status", "personality", "set-personality"])
     ap.add_argument("values", nargs="*")
     ap.add_argument("--duration", type=float)
     ap.add_argument("--mood", default="neutral")
@@ -352,6 +382,17 @@ def main():
         out = display.show(" ".join(args.values), args.mood)
     elif args.command == "flourish":
         out = robot.flourish(args.values[0] if args.values else "shimmy")
+    elif args.command == "personality":
+        p = get_personality()
+        out = {"ok": True, "personality": p.as_dict(), "summary": p.describe()}
+    elif args.command == "set-personality":
+        changes = {}
+        for item in args.values:
+            if "=" not in item:
+                raise SystemExit(f"expected NAME=VALUE, got {item!r}")
+            name, value = item.split("=", 1)
+            changes[name] = value
+        out = dispatch("set_personality", changes, robot, display)
     else:
         out = robot.status()
     print(json.dumps(out))
