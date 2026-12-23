@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -28,7 +29,8 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
              latency_range=None, noise_scale=1.0, torque_range=None,
              jitter_scale=1.0, speed_torque=False, deadband_deg=0.0,
              backlash_deg=0.0, armature=None, roll_torque_nm=None,
-             mass_kg=None, battery_kg=None, fallen_max_up=0.3):
+             mass_kg=None, battery_kg=None, fallen_max_up=0.3,
+             reward_preset="v1"):
     import gymnasium as gym
     from gymnasium import spaces
 
@@ -47,7 +49,8 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
                                backlash_deg=backlash_deg, armature=armature,
                                roll_torque_nm=roll_torque_nm,
                                mass_kg=mass_kg, battery_kg=battery_kg,
-                               fallen_max_up=fallen_max_up)
+                               fallen_max_up=fallen_max_up,
+                               reward_preset=reward_preset)
             self.observation_space = spaces.Box(
                 -np.inf, np.inf, (self.env.obs_dim,), np.float32)
             self.action_space = spaces.Box(
@@ -104,6 +107,7 @@ def evaluate(model, vec_norm=None, torque_nm=None, seconds=8.0,
         env.rng = np.random.default_rng(seed)
     obs = env.reset(randomize=randomize)
     x0 = env.sim.pose()[0][0]
+    yaw0 = env.sim.yaw()
     loads, pitches, jerks = [], [], []
     info: dict = {}
     prev = np.zeros(env.act_dim)
@@ -137,6 +141,11 @@ def evaluate(model, vec_norm=None, torque_nm=None, seconds=8.0,
         out["success"] = bool(info.get("success"))
         out["final_up"] = round(float(info.get("up", 0.0)), 3)
         out["time_to_upright_s"] = info.get("time_to_upright")
+    if task == "turn":
+        dyaw = math.atan2(math.sin(env.sim.yaw() - yaw0),
+                          math.cos(env.sim.yaw() - yaw0))
+        out["yaw_deg"] = round(math.degrees(dyaw), 1)
+        out["success"] = bool(info.get("success"))
     return out
 
 
@@ -196,6 +205,10 @@ def main():
     ap.add_argument("--seconds", type=float, default=8.0)
     ap.add_argument("--task", choices=["walk", "turn", "getup"], default="walk",
                     help="getup trains self-righting from random fallen poses")
+    ap.add_argument("--reward", choices=["v1", "v2", "v4"], default="v1",
+                    help="reward preset; v4 is the turn task's bounded "
+                         "yaw-rate tracking with balance pressure and a "
+                         "90 deg success stop")
     ap.add_argument("--getup-curriculum", type=float, nargs=3, default=None,
                     metavar=("START", "END", "ANNEAL_FRAC"),
                     help="getup only: anneal fallen_max_up from START (easy, "
@@ -319,6 +332,7 @@ def main():
     # post-training eval must see exactly the same env.
     env_opts = dict(torque_nm=args.torque,
                     sensor_noise=args.sensor_noise,
+                    reward_preset=args.reward,
                     latency_range=args.latency_range,
                     noise_scale=args.noise_scale,
                     torque_range=args.torque_range,
@@ -403,6 +417,7 @@ def main():
     export_mlp(model, args.out.with_suffix(".mlp.json"),
                meta={"torque_nm": args.torque, "task": args.task,
                      "seconds": args.seconds,
+                     "reward_preset": args.reward,
                      "getup_curriculum": curriculum,
                      # Record the full env so a later replay/benchmark can
                      # reproduce the model this policy was trained on.

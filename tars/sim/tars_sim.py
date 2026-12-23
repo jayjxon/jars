@@ -446,6 +446,36 @@ def run_scripted(duration: float, freq: float, amp: float, lift: float,
 
 
 # ---------------------------------------------------------------- RL env
+# Turn reward v4 coefficients. Rationale, measured in this sim (50 Hz,
+# max_steps=400 = 8 s, standing_z ~= 0.212 m):
+#   * A random-action episode turns at |yaw rate| ~0.8-0.9 rad/s on average
+#     (peak 5-8 rad/s), and the old turn PPO policies hit ~1.7 rad/s before
+#     falling in 40-60 steps. 0.8 rad/s is therefore a reachable, not a
+#     trivial, target rate; +-0.5 rad/s sigma accepts 0.3-1.3 rad/s.
+#   * rate_w=3.0/step is the main dense signal (max 1200 per 400 steps).
+#   * progress_w=8.0/rad telescopes to 12.6 for the full 90 deg, so a policy
+#     that actually reaches the goal gains more than it loses to the small
+#     balance penalties (typically ~0.2/step), without an unbounded dyaw.
+#   * up_w=2.0: 0.08/step at up=0.99, 0.5 at up=0.70, 0.9 at the 0.5 fall
+#     threshold - pressure grows sharply exactly where balance is lost.
+#   * height_w=2.0 * |z-standing_z|: normal wobble is 3-10 mm (0.01-0.02),
+#     a 5 cm squat costs 0.1/step.
+#   * pitch_w=1.0 * |pitch|: 0.09/step at the random-policy mean, 0.5 at 30 deg.
+#   * drift_w=3.0 beyond drift_allow=0.10 m: walking 2 m away costs 5.7/step,
+#     more than the maximum rate reward, so turning in place always wins.
+#   * smooth_w=0.05 * sum|da|: max 0.6/step (all six actions flip 2), a typical
+#     policy ~0.05-0.1; an energy tie-breaker, not a shaper.
+#   * power_w=0.002 * W: mean measured power 2.4 W, peak 7 W -> 0.005-0.014.
+#   * alive=0.5/step (200 over an episode) keeps standing valuable; a fall
+#     costs 100 once, about twice the success bonus, and forfeits the rest.
+TURN_V4 = {
+    "rate_w": 3.0, "rate_sigma": 0.5, "progress_w": 8.0,
+    "up_w": 2.0, "up_ref": 0.95, "height_w": 2.0, "pitch_w": 1.0,
+    "drift_w": 3.0, "drift_allow": 0.10, "smooth_w": 0.05,
+    "power_w": 0.002, "alive": 0.5, "success_bonus": 50.0, "fall_pen": 100.0,
+}
+
+
 class TarsEnv:
     """Minimal Gym-style env (no gym dependency) for training a walking policy.
 
@@ -472,7 +502,9 @@ class TarsEnv:
                  latency_range: tuple[int, int] | None = None,
                  noise_scale: float = 1.0,
                  torque_range: tuple[float, float] | None = None,
-                 jitter_scale: float = 1.0):
+                 jitter_scale: float = 1.0,
+                 turn_target_deg: float = 90.0, turn_rate: float = 0.8,
+                 turn_tol_deg: float = 15.0):
         self.sim = TarsSim(mass_kg=mass_kg, torque_nm=torque_nm,
                            roll_torque_nm=roll_torque_nm,
                            battery_kg=battery_kg, speed_torque=speed_torque,
@@ -501,6 +533,14 @@ class TarsEnv:
         self.sensor_noise = sensor_noise
         self.randomize = randomize
         self.reward_preset = reward_preset
+        self.turn_target_deg = float(turn_target_deg)
+        self.turn_rate = float(turn_rate)      # target |yaw rate|, rad/s
+        self.turn_tol_deg = float(turn_tol_deg)
+        # turn v4 state, initialised by reset()
+        self._turn_yaw0 = 0.0
+        self._turn_target = 0.0
+        self._turn_prev_err = 0.0
+        self._turn_xy0 = np.zeros(2)
         self.obs_feedback = obs_feedback
         self.obs_features = obs_features
         self._last_action = np.zeros(6)
@@ -567,6 +607,13 @@ class TarsEnv:
         # non-zero and drifts, plus white noise on every channel.
         self.noise_rng = np.random.default_rng(int(r.integers(0, 2**31)))
         self.gyro_bias = self.noise_rng.normal(0, 0.005)
+        if self.task == "turn":
+            p = self.sim.pose()[0]
+            self._turn_yaw0 = self.sim.yaw()
+            self._turn_target = _norm(
+                self._turn_yaw0 + math.radians(self.turn_target_deg))
+            self._turn_prev_err = _norm(self._turn_target - self._turn_yaw0)
+            self._turn_xy0 = np.array([p[0], p[1]])
         return self.obs()
 
     def set_fallen_max_up(self, value: float) -> None:
@@ -674,6 +721,8 @@ class TarsEnv:
         if self.task == "getup":
             return self._getup_step(a, pose, action_delta)
         if self.task == "turn":
+            if self.reward_preset == "v4":
+                return self._turn_v4_step(a, pose, action_delta, yaw0)
             dyaw = math.atan2(math.sin(self.sim.yaw() - yaw0),
                               math.cos(self.sim.yaw() - yaw0))
             reward = (
@@ -729,6 +778,56 @@ class TarsEnv:
                 "up": up, "success": success,
                 "time_to_upright": (self.n_steps / CTRL_HZ) if success else None,
                 "servo_load": self.sim.servo_load()}
+        return self.obs(pose), float(reward), done, info
+
+    def _turn_v4_step(self, a: np.ndarray, pose, action_delta: float,
+                      yaw0: float):
+        """Turn reward v4: bounded yaw-rate tracking toward a target heading.
+
+        Unlike v1's unbounded ``200 * dyaw``, this rewards the *rate* matching
+        ``turn_rate`` through a Gaussian kernel, so spinning faster than the
+        target earns no more, and it pays for progress toward
+        ``turn_target_deg`` (a telescoping potential). Balance is a real term
+        (up-axis, height, pitch), leaving the start area is penalised, and a
+        fall ends the episode with a large penalty. Success (within
+        ``turn_tol_deg`` while upright) also terminates, and is reported in
+        ``info["success"]`` separately from the return.
+        """
+        c = TURN_V4
+        pos, pitch = pose
+        yaw = self.sim.yaw()
+        rate = _norm(yaw - yaw0) * CTRL_HZ          # rad/s this step
+        err = _norm(self._turn_target - yaw)        # remaining, signed
+        target_rate = math.copysign(self.turn_rate, self._turn_target)
+        track = math.exp(-((rate - target_rate) / c["rate_sigma"]) ** 2)
+        progress = abs(self._turn_prev_err) - abs(err)
+        self._turn_prev_err = err
+        up = self.sim.up()
+        drift = float(np.hypot(*(pos[:2] - self._turn_xy0)))
+        reward = (
+            c["rate_w"] * track
+            + c["progress_w"] * progress
+            - c["up_w"] * max(0.0, c["up_ref"] - up)
+            - c["height_w"] * abs(pos[2] - self.sim.standing_z)
+            - c["pitch_w"] * abs(pitch)
+            - c["drift_w"] * max(0.0, drift - c["drift_allow"])
+            - c["smooth_w"] * action_delta
+            - c["power_w"] * self.sim.power()
+            + c["alive"]
+        )
+        fell = self.sim.fallen(pose)
+        success = (not fell and up > 0.9
+                   and abs(err) <= math.radians(self.turn_tol_deg))
+        if success:
+            reward += c["success_bonus"]
+        if fell:
+            reward -= c["fall_pen"]
+        done = fell or success or self.n_steps >= self.max_steps
+        info = {"x": float(pos[0]), "z": float(pos[2]),
+                "pitch": float(pitch),
+                "yaw_deg": float(math.degrees(_norm(yaw - self._turn_yaw0))),
+                "yaw_rate": float(rate), "up": float(up),
+                "drift_m": drift, "success": bool(success)}
         return self.obs(pose), float(reward), done, info
 
 

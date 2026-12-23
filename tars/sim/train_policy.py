@@ -187,8 +187,11 @@ def main():
                     help="parallel rollout processes (1 = sequential)")
     ap.add_argument("--policy-bins", type=int, default=1,
                     help="phase-indexed policy: one linear map per gait-phase bin")
-    ap.add_argument("--reward", choices=["v1", "v2"], default="v1",
-                    help="v2 = lower forward weight, bigger alive/fall terms, smoothness penalty")
+    ap.add_argument("--reward", choices=["v1", "v2", "v4"], default="v1",
+                    help="v2 = lower forward weight, bigger alive/fall terms, "
+                         "smoothness penalty; v4 = turn only: bounded yaw-rate "
+                         "tracking (0.8 rad/s) toward 90 deg with balance "
+                         "pressure and a success stop")
     ap.add_argument("--no-feedback", action="store_true",
                     help="observations use commanded angles only (test encoder value)")
     ap.add_argument("--init", type=Path, default=None,
