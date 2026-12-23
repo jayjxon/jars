@@ -56,10 +56,26 @@ def _init_worker(cfg):
 
 
 def _worker_rollout(job):
-    A, mean, std, seed, bins = job
+    A, mean, std, seed, bins, fallen_max_up = job
     A, mean, std = (np.asarray(v) for v in (A, mean, std))
+    if fallen_max_up is not None:
+        _WORKER_ENV.set_fallen_max_up(fallen_max_up)
     _WORKER_ENV.rng = np.random.default_rng(seed)   # reproducible per job
     return rollout(_WORKER_ENV, A, mean, std, _WORKER_ENV.max_steps, bins)
+
+
+def curriculum_max_up(spec, it: int, iterations: int) -> float | None:
+    """fallen_max_up for iteration ``it``: START -> END over ANNEAL_FRAC.
+
+    ``spec`` is (START, END, ANNEAL_FRAC) or None (no curriculum). START is a
+    larger (easier) up-axis bound, END the full-difficulty bound.
+    """
+    if not spec:
+        return None
+    start, end, frac = spec
+    span = max(1e-9, iterations * frac)
+    t = min(1.0, max(0.0, it / span))
+    return start + (end - start) * t
 
 
 def rollout(env, A, mean, std, steps, bins=1):
@@ -179,6 +195,11 @@ def main():
                     help="warm-start A from a previous policy JSON")
     ap.add_argument("--obs", choices=["basic", "roll", "full"], default="full",
                     help="observation set: basic=state only, roll adds it, full adds contacts")
+    ap.add_argument("--getup-curriculum", type=float, nargs=3, default=None,
+                    metavar=("START", "END", "ANNEAL_FRAC"),
+                    help="getup only: anneal fallen_max_up from START (easy, "
+                         "near-upright poses) to END over the first "
+                         "ANNEAL_FRAC of iterations, e.g. 0.8 0.3 0.4")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--resume", action="store_true",
                     help="continue from <out>.ckpt.json (policy, best policy, RNG state)")
@@ -199,6 +220,12 @@ def main():
                   obs_features=args.obs,
                   roll_torque_nm=args.roll_torque,
                   obs_feedback="commanded" if args.no_feedback else "measured")
+    curriculum = args.getup_curriculum if args.task == "getup" else None
+    if args.getup_curriculum and args.task != "getup":
+        print("--getup-curriculum only applies to --task getup; ignored",
+              flush=True)
+    if curriculum:
+        env.set_fallen_max_up(curriculum[0])
     unit = "deg" if args.task == "turn" else ("up" if args.task == "getup" else "m")
 
     bins = max(1, args.policy_bins)
@@ -238,6 +265,11 @@ def main():
             if args.workers > 1 else None)
 
     for it in range(start_it, args.iterations):
+        # Curriculum is applied per iteration: workers get it with each job,
+        # the sequential env and the evaluator use it directly.
+        max_up = curriculum_max_up(curriculum, it, args.iterations)
+        if max_up is not None:
+            env.set_fallen_max_up(max_up)
         deltas = [rng.standard_normal(A.shape) for _ in range(args.directions)]
         if pool:
             jobs = []
@@ -245,9 +277,9 @@ def main():
                 seed = args.seed * 100000 + it * 1000 + j
                 # common random numbers: both sides see the same perturbation
                 jobs.append(((A + args.noise * d).tolist(), mean.tolist(),
-                             std.tolist(), seed, bins))
+                             std.tolist(), seed, bins, max_up))
                 jobs.append(((A - args.noise * d).tolist(), mean.tolist(),
-                             std.tolist(), seed, bins))
+                             std.tolist(), seed, bins, max_up))
             results = list(pool.map(_worker_rollout, jobs))
             r_pos, r_neg = results[0::2], results[1::2]
         else:
@@ -289,6 +321,8 @@ def main():
             }, indent=2))
             print(f"checkpoint {ckpt_path}", flush=True)
 
+    if curriculum:
+        env.set_fallen_max_up(curriculum[1])   # final eval at full difficulty
     dist, surv, speed = evaluate(env, best_A, mean, std, steps, episodes=5, bins=bins)
     if args.task == "getup":
         print(f"\nbest policy: up {dist:.2f}, success {surv:.0%}, "
@@ -308,6 +342,7 @@ def main():
         "obs_feedback": "commanded" if args.no_feedback else "measured",
         "policy_bins": bins,
         "obs_features": args.obs,
+        "getup_curriculum": curriculum,
         "A": best_A.tolist(), "mean": mean.tolist(), "std": std.tolist(),
         "eval_distance_m": dist, "eval_speed_m_s": speed, "eval_survived": surv,
         **({"eval_success": surv, "upright_steps": env.upright_steps}

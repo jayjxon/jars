@@ -28,7 +28,7 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
              latency_range=None, noise_scale=1.0, torque_range=None,
              jitter_scale=1.0, speed_torque=False, deadband_deg=0.0,
              backlash_deg=0.0, armature=None, roll_torque_nm=None,
-             mass_kg=None, battery_kg=None):
+             mass_kg=None, battery_kg=None, fallen_max_up=0.3):
     import gymnasium as gym
     from gymnasium import spaces
 
@@ -46,7 +46,8 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
                                deadband_deg=deadband_deg,
                                backlash_deg=backlash_deg, armature=armature,
                                roll_torque_nm=roll_torque_nm,
-                               mass_kg=mass_kg, battery_kg=battery_kg)
+                               mass_kg=mass_kg, battery_kg=battery_kg,
+                               fallen_max_up=fallen_max_up)
             self.observation_space = spaces.Box(
                 -np.inf, np.inf, (self.env.obs_dim,), np.float32)
             self.action_space = spaces.Box(
@@ -60,6 +61,10 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
         def step(self, action):
             obs, reward, done, info = self.env.step(action)
             return obs, reward, done, False, info
+
+        def set_fallen_max_up(self, value):
+            """Curriculum hook, reachable from the vec env via env_method."""
+            self.env.set_fallen_max_up(value)
 
     return TarsGym()
 
@@ -191,6 +196,11 @@ def main():
     ap.add_argument("--seconds", type=float, default=8.0)
     ap.add_argument("--task", choices=["walk", "turn", "getup"], default="walk",
                     help="getup trains self-righting from random fallen poses")
+    ap.add_argument("--getup-curriculum", type=float, nargs=3, default=None,
+                    metavar=("START", "END", "ANNEAL_FRAC"),
+                    help="getup only: anneal fallen_max_up from START (easy, "
+                         "near-upright poses) to END over the first "
+                         "ANNEAL_FRAC of --timesteps, e.g. 0.8 0.3 0.4")
     ap.add_argument("--sensor-noise", action="store_true")
     ap.add_argument("--latency-range", type=int, nargs=2, default=None,
                     metavar=("MIN", "MAX"),
@@ -248,7 +258,7 @@ def main():
     args = ap.parse_args()
 
     from stable_baselines3 import PPO
-    from stable_baselines3.common.callbacks import BaseCallback
+    from stable_baselines3.common.callbacks import BaseCallback, CallbackList
     from stable_baselines3.common.vec_env import (DummyVecEnv, SubprocVecEnv,
                                                  VecNormalize)
 
@@ -281,6 +291,30 @@ def main():
                 self.next_save += self.every
             return True
 
+    class GetupCurriculumCallback(BaseCallback):
+        """Anneal the initial fallen-pose difficulty over training.
+
+        Pushes ``fallen_max_up`` to every worker through ``env_method`` (works
+        for both DummyVecEnv and SubprocVecEnv): START (easy, near-upright)
+        linearly to END (full range) over the first ``anneal_frac`` of the
+        step budget. Values are only pushed when they change.
+        """
+
+        def __init__(self, start: float, end: float, anneal_frac: float,
+                     total_timesteps: int):
+            super().__init__()
+            self.start, self.end = start, end
+            self.span = max(1, int(total_timesteps * anneal_frac))
+            self.last = None
+
+        def _on_step(self) -> bool:
+            t = min(1.0, self.num_timesteps / self.span)
+            value = self.start + (self.end - self.start) * t
+            if self.last is None or abs(value - self.last) > 1e-4:
+                self.training_env.env_method("set_fallen_max_up", float(value))
+                self.last = value
+            return True
+
     # One source of truth for the model/domain options: training and the
     # post-training eval must see exactly the same env.
     env_opts = dict(torque_nm=args.torque,
@@ -297,8 +331,15 @@ def main():
                     mass_kg=args.mass,
                     battery_kg=args.battery)
 
+    curriculum = args.getup_curriculum if args.task == "getup" else None
+    if args.getup_curriculum and args.task != "getup":
+        print("--getup-curriculum only applies to --task getup; ignored",
+              flush=True)
+    start_up = curriculum[0] if curriculum else 0.3
+
     def make():
-        return make_gym(task=args.task, seconds=args.seconds, **env_opts)
+        return make_gym(task=args.task, seconds=args.seconds,
+                        fallen_max_up=start_up, **env_opts)
 
     raw_vec = (SubprocVecEnv([make] * args.n_envs) if args.n_envs > 1
                else DummyVecEnv([make]))
@@ -337,10 +378,14 @@ def main():
     if model.num_timesteps < args.timesteps:
         # With reset_num_timesteps=False SB3 adds num_timesteps back onto the
         # budget, so pass the remainder to stop at --timesteps in total.
+        callbacks = [CheckpointCallback(ckpt_dir, vec,
+                                        every=args.checkpoint_every)]
+        if curriculum:
+            callbacks.append(GetupCurriculumCallback(
+                curriculum[0], curriculum[1], curriculum[2], args.timesteps))
         model.learn(total_timesteps=args.timesteps - model.num_timesteps,
                     reset_num_timesteps=model.num_timesteps == 0,
-                    callback=CheckpointCallback(ckpt_dir, vec,
-                                                every=args.checkpoint_every))
+                    callback=CallbackList(callbacks))
     else:
         print(f"checkpoint already at {model.num_timesteps} >= "
               f"{args.timesteps} steps; nothing to train", flush=True)
@@ -358,6 +403,7 @@ def main():
     export_mlp(model, args.out.with_suffix(".mlp.json"),
                meta={"torque_nm": args.torque, "task": args.task,
                      "seconds": args.seconds,
+                     "getup_curriculum": curriculum,
                      # Record the full env so a later replay/benchmark can
                      # reproduce the model this policy was trained on.
                      "env_options": env_opts,

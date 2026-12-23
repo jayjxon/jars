@@ -569,6 +569,15 @@ class TarsEnv:
         self.gyro_bias = self.noise_rng.normal(0, 0.005)
         return self.obs()
 
+    def set_fallen_max_up(self, value: float) -> None:
+        """Curriculum hook: set how upright the initial fallen poses may be.
+
+        Only used by task="getup" resets. 0.3 is the full range (>= ~72 deg
+        from vertical); larger values keep the sampled attitude closer to
+        upright, which makes self-righting easier early in training.
+        """
+        self.fallen_max_up = float(min(max(value, 1e-3), 1.0))
+
     def _reset_fallen(self, rng):
         """Put the robot in a random fallen attitude and let it settle.
 
