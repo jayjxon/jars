@@ -86,8 +86,13 @@ def evaluate(model, vec_norm=None, torque_nm=None, seconds=8.0) -> dict:
     }
 
 
-def export_mlp(model, path: Path, meta: dict | None = None):
-    """SB3 MLP policy -> JSON with tanh activations, for tars_sim playback."""
+def export_mlp(model, path: Path, meta: dict | None = None,
+               obs_mean=None, obs_std=None):
+    """SB3 MLP policy -> JSON with tanh activations, for tars_sim playback.
+
+    obs_mean/obs_std are the VecNormalize statistics - without them the
+    exported policy sees raw observations and behaves nothing like training.
+    """
     import torch
 
     layers = []
@@ -102,8 +107,13 @@ def export_mlp(model, path: Path, meta: dict | None = None):
         "W": out.weight.detach().cpu().numpy().tolist(),
         "b": out.bias.detach().cpu().numpy().tolist(),
     })
+    norm = {}
+    if obs_mean is not None and obs_std is not None:
+        norm = {"obs_mean": list(map(float, obs_mean)),
+                "obs_std": list(map(float, obs_std))}
     path.write_text(json.dumps({
-        "kind": "mlp", "activation": "tanh", "layers": layers, **(meta or {}),
+        "kind": "mlp", "activation": "tanh", "layers": layers,
+        **norm, **(meta or {}),
     }, indent=2))
 
 
@@ -148,7 +158,9 @@ def main():
     args.out.with_suffix(".metrics.json").write_text(json.dumps(metrics, indent=2))
 
     export_mlp(model, args.out.with_suffix(".mlp.json"),
-               meta={"torque_nm": args.torque, "metrics": metrics})
+               meta={"torque_nm": args.torque, "metrics": metrics},
+               obs_mean=vec.obs_rms.mean,
+               obs_std=np.sqrt(vec.obs_rms.var + 1e-8))
     print(f"saved {args.out}.zip and {args.out.with_suffix('.mlp.json')}")
 
 

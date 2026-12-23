@@ -46,31 +46,62 @@ Exit check: a single leg lifts, swings and holds under its own weight.
 - [ ] Port the scripted gait from Python to the `.ino`
 - [ ] Fall-safe: STOP on tilt > 30 degrees
 - [x] Train an ARS policy in sim (`train_policy.py`)
+  - Standard evaluation is `benchmark_policy.py` (20 episodes, randomized
+    initial states + sensor noise, 8 s); single-episode evals are misleading
+    (seed 1 below). Baseline `forward_ars16_basic`: 45% survive, +0.609
+    (+-0.147) m, 0.099 m/s.
   - Optimistic model + hip roll: 7.6 m in 8 s (0.95 m/s), 100% survival
     under initial-state randomization.
   - Realistic model (1.64 kg, 1.08 Nm, 50 Hz, slew + latency): 0.79 m at
     0.10 m/s in the clean environment.
-  - Variations that did NOT help: 1.25 kg (-24% mass), 2.0 Nm (+85%
-    torque), rocker feet (r=0.08, r=0.03), roll observations, contact
-    observations + double-support reward, and a 4-bin phase-indexed policy -
-    each found no surviving gait in a single ARS run. Mass, torque, feet,
-    sensing and policy structure alone are not the bottleneck; ARS is
-    noisy, so treat single runs as weak evidence.
+  - Variations with no surviving gait in a single ARS run: rocker feet
+    (r=0.08, r=0.03), roll observations, and contact observations +
+    double-support reward. ARS is noisy, so treat single runs as weak
+    evidence.
+  - Retests after the trainer fixes, scored with the benchmark (all were
+    previously concluded negative):
+    - **2.0 Nm torque helps** - the old "more torque doesn't help" is
+      overturned: eval 1.46 m / 0.18 m/s survived; benchmark 25% survive,
+      +0.619 (+-0.495) m, 0.131 m/s; deterministic replay 0.887 m / 0.179 m/s
+      (falls at 4.96 s). But the policy is tuned to the model it trained on:
+      on the stock 1.08 Nm model it walks only 0.141 m.
+    - 1.25 kg mass: eval 0.88 m / 0.11 m/s; benchmark 25%, +0.240 (+-0.251)
+      m. No speed gain, but steps above 70% servo load fall 82% -> 61%.
+    - 4-bin phase-indexed policy (`--policy-bins 4`): no survivor - the
+      earlier negative stands.
+    - Reward v2 with warm start: eval 0.94 m / 0.12 m/s; benchmark 10%,
+      +0.230 (+-0.236) m - on par on eval, worse on the benchmark.
+    - Basic obs, seed 1: best-looking eval (1.71 m / 0.21 m/s), but benchmark
+      only 25%, +0.462 (+-0.254) m - worse than the original survivor; a
+      lucky eval episode, not a better policy.
+    - 2.0 Nm with no joint feedback: no survivor - encoders are still needed
+      even with stronger servos.
+    - Roll-only 2 Nm (two runs): no survivor - the torque gain comes from the
+      swing actuators, not hip roll.
   - Diagnosed cause of fragility: the surviving gait runs above 70% servo
     load 72% of the time and peaks at 100% - no torque margin.
-  - Sensor noise (IMU bias drift + white noise): the clean policy falls
-    (-0.12 m) and noise-trained ARS converges to standing still. No
-    robustness margin to trade.
-  - PPO (stable-baselines3, 200k steps, 8 envs): 0.143 m at 1.08 Nm and
-    0.172 m at 2.0 Nm, both fell. At 2 Nm servo saturation drops from 74%
-    to 18% of steps yet it still falls - control/mechanism, not torque, is
-    the bottleneck.
+  - Sensor noise (IMU bias drift + white noise): the clean policy is fragile
+    under it (baseline survives 45% of benchmark episodes), and noise-trained
+    ARS converges to standing still. No robustness margin to trade.
+  - PPO (stable-baselines3) with the fixed setup (per-env seeds,
+    VecNormalize, 1M steps, 4 envs): ppo_v2 survives training eval at
+    2.575 m, 92% of steps above 70% servo load; benchmark 30% survive,
+    +1.800 (+-0.710) m, 0.314 m/s - ~3x the best ARS distance (+2.502
+    (+-0.434) m without sensor noise). Survival is the weak point (falls in
+    most randomized episodes).
+  - PPO export bug, fixed: the MLP export dropped the VecNormalize
+    observation statistics, so replayed policies behaved nothing like
+    training (0.094 m before the fix). The export now embeds obs mean/std
+    and playback applies them, verified against stable-baselines3's own
+    predict to 1e-6. **PPO policies must be replayed/benchmarked with
+    normalization.**
   - Joint feedback matters: with measured joint states, basic-obs ARS finds a
     survivor (ars16: 0.84 m, 0.10 m/s, 100%); pretending there are no encoders
     (commanded-only observations) finds none (ars17). Supports the ~$20-25
     AS5600 + INA226 feedback option in the BOM.
-  - Documented state of the art for this morphology is ~0.1 m/s; rolling is
-    the proven speed mode.
+  - Documented state of the art for this morphology is ~0.1 m/s; ppo_v2 now
+    reaches 0.314 m/s but survives only 30% of benchmark episodes, so robust
+    walking is still the open problem.
 
 Exit check: 10 consecutive steps on carpet without falling.
 

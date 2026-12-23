@@ -111,19 +111,33 @@ Read `docs/PLAN.md` for phases, `docs/BOM.md` for the shopping list, and
   in the simulator (`--target`) where position is known, not on the real robot.
 - **Learned gait degrades with realism.** Optimistic model: 7.6 m in 8 s
   (0.95 m/s). Realistic model (1.64 kg, 1.08 Nm servos, 50 Hz control, slew
-  limits, latency): **0.79 m at 0.10 m/s**, survived. Variations that did
-  not beat it in single ARS runs: 1.25 kg mass, 2 Nm torque, rocker feet
-  (r = 0.08 and 0.03), roll observations, foot-contact observations with a
-  double-support reward, and a 4-bin phase-indexed policy. With IMU noise
-  and drift the same policy falls (-0.12 m), and training under noise
-  converges to standing still. The surviving gait runs at >70% servo load
-  72% of the time (peaking at 100%), so it has no torque margin - which is
-  why any disturbance ends it. The documented state of the art for this
-  morphology is ~0.1 m/s; speed comes from rolling, not walking.
-- **PPO didn't beat ARS.** stable-baselines3 at 200k steps: 0.14 m (1.08 Nm)
-  and 0.17 m (2.0 Nm), both falling. At 2 Nm saturation fell to 18% of
-  steps, so torque is not the remaining bottleneck - the mechanism and
-  controller are.
+  limits, latency): **0.79 m at 0.10 m/s**, survived. Evaluate with
+  `sim/benchmark_policy.py` (20 episodes, randomized starts + sensor noise,
+  8 s): the basic-obs survivor scores 45% survive, +0.609 m, 0.099 m/s -
+  single-episode evals are misleading (seed 1 looked best at 1.71 m but
+  benchmarked at 25%, +0.462 m). With IMU noise and drift it is fragile, and
+  training under noise converges to standing still. The surviving gait runs
+  at >70% servo load 72% of the time (peaking at 100%), so it has no torque
+  margin - which is why any disturbance ends it. Documented state of the art
+  for this morphology is ~0.1 m/s; ppo_v2 reaches 0.314 m/s but survives
+  only 30% of episodes.
+- **Torque helps, but the policy is tuned to its model.** Retested after
+  trainer fixes, 2.0 Nm servos give the best ARS result (eval 1.46 m /
+  0.18 m/s; benchmark 25%, +0.619 m, 0.131 m/s), overturning the earlier
+  "more torque doesn't help". On the stock 1.08 Nm model the same policy
+  walks only 0.141 m, and hip-roll-only 2 Nm finds no survivor - the gain is
+  from the swing actuators. 1.25 kg mass adds no speed (saturation 82% ->
+  61%), and without joint feedback no survivor exists at 2 Nm, so the
+  encoders remain necessary.
+- **PPO is now the best walker, but falls easily.** Fixed setup (per-env
+  seeds, VecNormalize, 1M steps, 4 envs): ppo_v2 survives training eval at
+  2.575 m (92% of steps above 70% servo load) and benchmarks at 30% survive,
+  +1.800 (+-0.710) m, 0.314 m/s - ~3x the best ARS distance (+2.502
+  (+-0.434) m without sensor noise). PPO policies must be replayed and
+  benchmarked with observation normalization: a bug had dropped the
+  VecNormalize stats from the MLP export (0.094 m replayed before the fix);
+  the export now embeds obs mean/std and playback applies them, verified
+  against stable-baselines3's predict to 1e-6.
 - **Scripted gait is a baseline only.** It survives the optimistic model at
   ~2 cm/s and falls quickly under realistic physics; it exists to compare
   against the learned policies.

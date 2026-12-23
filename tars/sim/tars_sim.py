@@ -582,6 +582,9 @@ def run_policy(policy_path: Path, duration: float = 10.0,
     for _ in range(int(duration * CTRL_HZ)):
         if mlp is not None:
             x = obs.astype(np.float64)
+            if "obs_mean" in data:   # VecNormalize statistics from PPO
+                x = np.clip((x - np.array(data["obs_mean"])) /
+                            (np.array(data["obs_std"]) + 1e-8), -10.0, 10.0)
             for i, (W, b) in enumerate(mlp):
                 x = W @ x + b
                 if i < len(mlp) - 1:
