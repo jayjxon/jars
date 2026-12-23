@@ -5,3 +5,5 @@ tars_reply.wav
 tars/firmware/tars_gait/policy.h
 .arduino/
 tars/sim/policies/*.zip
+tars/firmware/tars_gait/build/
+tars/sim/policies/checkpoints/

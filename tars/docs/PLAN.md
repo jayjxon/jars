@@ -292,3 +292,37 @@ survival, and after a fall the robot just lies there (getup is the multiplier).
 bc9d1a3); it fails on both models (0% survive, 0.21-0.24 m), so it is simply
 not a walker. The eval path now forwards every env option, seeded and
 randomized like training.
+
+## 2026-12-23 - full-realism benchmark fix, getup breakthrough, turn artifact
+
+- **Benchmarks dropped realism flags.** `turn_benchmark.py`,
+  `getup_benchmark.py` and `benchmark_policy.py` did not forward all
+  `TarsEnv` options, so evaluations silently ran on the ideal servo model.
+  All three now forward `--speed-torque --deadband --backlash --armature
+  --latency-range` (and the ppo_train eval path forwards `--friction-range
+  --softness-range` too).
+- **Surface DR implemented** in `tars_sim.py`/`ppo_train.py`
+  (`--friction-range 0.4 1.0 --softness-range 0.02 0.05`); resamples geom
+  friction/solref on floor+feet at reset. Smoke-tested (mu 0.78, tau 0.028).
+- **Getup v2 wide-joint (2M, full realism) works**: 50-episode benchmark:
+  stage 0.5 reoriented 100%, stage 0.7 over_feet 82%, stage 0.9 standing
+  60% (30/50; max up 0.94, 2.89 s mean). First successful self-righting in
+  sim, only after wide +/-166 deg joints made standing reachable. The
+  0.622 inline single-episode eval understated it.
+- **Turn v4 t20 2M is an ideal-servo artifact**: no-realism benchmark gave
+  72.8 +/- 6.4 deg, 96% survive, 68% <90 deg success, 100% consistency;
+  under full realism (`--speed-torque --deadband 1.5 --backlash 1.5
+  --armature 0.02 --latency-range 1 3`) it collapses to -6.8 +/- 35.9 deg,
+  20% survive, 0% success. The continuation resume command omitted the
+  realism flags. Retraining turn under realism now.
+- **`ppo_real_ft2` walker has unmodeled latency/armature fragility.** Its
+  stored training config is speed-torque + deadband 1.5 + backlash 1.5 only
+  (no armature, no latency). 20-episode replay: trained config 90% survive,
+  +3.184 m, 0.411 m/s; +armature 0.02 -> 0% survive; +latency 1-3 steps ->
+  30%; +both -> 0%. A robust walker needs both in training. Training
+  `ppo_walk_robust_t20` (full realism + friction 0.4-1.0 + softness
+  0.02-0.05 + sensor noise, gSDE 128x2, 2.5M steps) now.
+- **CAD frame** first pass committed (`tars/cad/tars_mini.scad` + STL
+  generator): hip/leg/foot/torso, parameterized from `tars.xml`; big open
+  items are servo orientation, hip roll/lift linkages, real battery fit,
+  mass/balance closure. STLs are gitignored (`tars/cad/stl/`).
