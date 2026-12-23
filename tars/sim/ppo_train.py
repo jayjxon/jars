@@ -24,7 +24,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tars_sim import CTRL_HZ, TarsEnv  # noqa: E402
 
 
-def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0):
+def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
+             latency_range=None, noise_scale=1.0, torque_range=None,
+             jitter_scale=1.0):
     import gymnasium as gym
     from gymnasium import spaces
 
@@ -33,7 +35,11 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0):
 
         def __init__(self):
             self.env = TarsEnv(max_steps=int(seconds * CTRL_HZ), task=task,
-                               sensor_noise=sensor_noise, torque_nm=torque_nm)
+                               sensor_noise=sensor_noise, torque_nm=torque_nm,
+                               latency_range=latency_range,
+                               noise_scale=noise_scale,
+                               torque_range=torque_range,
+                               jitter_scale=jitter_scale)
             self.observation_space = spaces.Box(
                 -np.inf, np.inf, (self.env.obs_dim,), np.float32)
             self.action_space = spaces.Box(
@@ -49,6 +55,20 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0):
             return obs, reward, done, False, info
 
     return TarsGym()
+
+
+def policy_kwargs(g_sde: bool, net_arch: tuple[int, int]) -> dict:
+    """SB3 policy_kwargs for the requested policy architecture.
+
+    ``--net-arch WIDTH DEPTH`` becomes ``[WIDTH] * DEPTH`` (SB3's default is
+    ``[64, 64]``). ``--gSDE`` adds ``log_std_init=-2``: state-dependent
+    exploration with a small initial noise keeps the knife-edge biped from
+    being kicked over before it learns to balance.
+    """
+    kwargs: dict = {"net_arch": [net_arch[0]] * net_arch[1]}
+    if g_sde:
+        kwargs["log_std_init"] = -2
+    return kwargs
 
 
 def evaluate(model, vec_norm=None, torque_nm=None, seconds=8.0,
@@ -102,6 +122,10 @@ def export_mlp(model, path: Path, meta: dict | None = None,
                obs_mean=None, obs_std=None):
     """SB3 MLP policy -> JSON with tanh activations, for tars_sim playback.
 
+    Walks ``mlp_extractor.policy_net``, so any ``--net-arch`` width/depth
+    exports. With ``--gSDE`` only the policy mean is exported: the
+    state-dependent noise is exploration, not part of the mean action.
+
     obs_mean/obs_std are the VecNormalize statistics - without them the
     exported policy sees raw observations and behaves nothing like training.
     """
@@ -151,12 +175,43 @@ def main():
     ap.add_argument("--task", choices=["walk", "turn", "getup"], default="walk",
                     help="getup trains self-righting from random fallen poses")
     ap.add_argument("--sensor-noise", action="store_true")
+    ap.add_argument("--latency-range", type=int, nargs=2, default=None,
+                    metavar=("MIN", "MAX"),
+                    help="per-episode control latency range in control steps "
+                         "(1 step = 20 ms), e.g. 1 3 for 20-60 ms")
+    ap.add_argument("--noise-scale", type=float, default=1.0,
+                    help="multiply every sensor-noise sigma (with --sensor-noise)")
+    ap.add_argument("--torque-range", type=float, nargs=2, default=None,
+                    metavar=("MIN", "MAX"),
+                    help="per-episode servo torque range in Nm, applied as a "
+                         "multiplier to the swing+roll forcerange, e.g. 1.5 2.0")
+    ap.add_argument("--jitter-scale", type=float, default=1.0,
+                    help="multiply the reset initial-state randomization ranges")
+    ap.add_argument("--gSDE", action="store_true",
+                    help="generalized state-dependent exploration "
+                         "(use_sde=True, sde_sample_freq=4, log_std_init=-2)")
+    ap.add_argument("--net-arch", type=int, nargs=2, default=(64, 2),
+                    metavar=("WIDTH", "DEPTH"),
+                    help="policy MLP as WIDTH neurons x DEPTH layers, e.g. "
+                         "128 2 for 128x128 (default: 64 2 = 64x64, SB3's "
+                         "default)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--resume", action="store_true",
                     help="continue from the latest checkpoint under "
                          "policies/checkpoints/<out-name>/ (model + vecnorm)")
     ap.add_argument("--checkpoint-every", type=int, default=50_000,
                     help="save a checkpoint every N environment steps")
+    ap.add_argument("--target-kl", type=float, default=None,
+                    help="PPO early-stopping KL threshold (default: off)")
+    ap.add_argument("--n-epochs", type=int, default=10,
+                    help="PPO epochs per rollout")
+    ap.add_argument("--norm-reward", action=argparse.BooleanOptionalAction,
+                    default=True,
+                    help="VecNormalize reward normalization (default: on)")
+    ap.add_argument("--gamma", type=float, default=0.99,
+                    help="discount factor")
+    ap.add_argument("--lr-schedule", action="store_true",
+                    help="linear learning rate 3e-4 -> 1e-5 instead of constant")
     ap.add_argument("--out", type=Path,
                     default=Path("tars/sim/policies/ppo_model"))
     args = ap.parse_args()
@@ -199,7 +254,11 @@ def main():
         return make_gym(torque_nm=args.torque,
                         task=args.task,
                         sensor_noise=args.sensor_noise,
-                        seconds=args.seconds)
+                        seconds=args.seconds,
+                        latency_range=args.latency_range,
+                        noise_scale=args.noise_scale,
+                        torque_range=args.torque_range,
+                        jitter_scale=args.jitter_scale)
 
     raw_vec = (SubprocVecEnv([make] * args.n_envs) if args.n_envs > 1
                else DummyVecEnv([make]))
@@ -218,11 +277,22 @@ def main():
             print(f"no checkpoint in {ckpt_dir}; starting fresh", flush=True)
 
     if model is None:
-        vec = VecNormalize(raw_vec, norm_obs=True, norm_reward=True,
+        vec = VecNormalize(raw_vec, norm_obs=True,
+                           norm_reward=args.norm_reward,
                            clip_obs=10.0)
+        lr = 3e-4
+        if args.lr_schedule:
+            # linear_schedule decays to 0; add a 1e-5 floor for late training.
+            from stable_baselines3.common.utils import linear_schedule
+            decay = linear_schedule(3e-4 - 1e-5)
+            lr = lambda progress: 1e-5 + decay(progress)  # noqa: E731
         model = PPO("MlpPolicy", vec, verbose=1, seed=args.seed,
-                    n_steps=1024, batch_size=256, learning_rate=3e-4,
-                    gamma=0.99, gae_lambda=0.95, ent_coef=0.005)
+                    n_steps=1024, batch_size=256, learning_rate=lr,
+                    n_epochs=args.n_epochs, target_kl=args.target_kl,
+                    gamma=args.gamma, gae_lambda=0.95, ent_coef=0.005,
+                    use_sde=args.gSDE,
+                    sde_sample_freq=4 if args.gSDE else -1,
+                    policy_kwargs=policy_kwargs(args.gSDE, args.net_arch))
 
     if model.num_timesteps < args.timesteps:
         # With reset_num_timesteps=False SB3 adds num_timesteps back onto the

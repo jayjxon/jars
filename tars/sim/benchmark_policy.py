@@ -66,14 +66,18 @@ def make_act_fn(data: dict, env: TarsEnv):
 
 def benchmark(path: Path, episodes: int, duration: float, seed0: int,
               mass_kg=None, torque_nm=None, roll_torque_nm=None,
-              battery_kg=None, noise: bool = True) -> dict:
+              battery_kg=None, noise: bool = True, speed_torque: bool = False,
+              deadband_deg: float = 0.0, backlash_deg: float = 0.0,
+              armature=None) -> dict:
     data = json.loads(Path(path).read_text())
     task = data.get("task", "walk")
     env = TarsEnv(max_steps=int(duration * CTRL_HZ), task=task,
                   sensor_noise=noise,
                   obs_features=data.get("obs_features", "full"),
                   mass_kg=mass_kg, torque_nm=torque_nm,
-                  roll_torque_nm=roll_torque_nm, battery_kg=battery_kg)
+                  roll_torque_nm=roll_torque_nm, battery_kg=battery_kg,
+                  speed_torque=speed_torque, deadband_deg=deadband_deg,
+                  backlash_deg=backlash_deg, armature=armature)
     act = make_act_fn(data, env)
 
     dists, speeds, survived, loads = [], [], [], []
@@ -117,6 +121,14 @@ def main():
     ap.add_argument("--roll-torque", type=float, default=None)
     ap.add_argument("--no-noise", action="store_true",
                     help="keep randomized starts but no sensor noise")
+    ap.add_argument("--speed-torque", action="store_true",
+                    help="MG996R speed-torque envelope instead of full torque")
+    ap.add_argument("--deadband", type=float, default=0.0, metavar="DEG",
+                    help="servo deadband in degrees")
+    ap.add_argument("--backlash", type=float, default=0.0, metavar="DEG",
+                    help="gear backlash in degrees")
+    ap.add_argument("--armature", type=float, default=None, metavar="KG_M2",
+                    help="joint armature (reflected rotor inertia)")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
@@ -125,8 +137,10 @@ def main():
         row = benchmark(p, args.episodes, args.duration, args.seed,
                         mass_kg=args.mass, torque_nm=args.torque,
                         roll_torque_nm=args.roll_torque,
-                        battery_kg=args.battery,
-                        noise=not args.no_noise)
+                        battery_kg=args.battery, noise=not args.no_noise,
+                        speed_torque=args.speed_torque,
+                        deadband_deg=args.deadband,
+                        backlash_deg=args.backlash, armature=args.armature)
         rows.append(row)
         print(f"{row['policy']:34s} survive {row['survival_pct']:5.1f}%  "
               f"dist {row['dist_mean']:+.3f} ± {row['dist_std']:.3f} m  "

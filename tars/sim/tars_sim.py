@@ -16,6 +16,7 @@ policy is meant to beat. Expect it to walk for a few steps and then fall.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 from collections import deque
@@ -99,13 +100,14 @@ def _load_model(xml: Path, wide: bool, mass_kg: float | None = None,
                 torque_nm: float | None = None,
                 timestep: float | None = None,
                 roll_torque_nm: float | None = None,
-                battery_kg: float | None = None) -> mujoco.MjModel:
+                battery_kg: float | None = None,
+                armature: float | None = None) -> mujoco.MjModel:
     """Compile each (xml, wide, mass, torque, timestep) combination once."""
     if mass_kg is not None and battery_kg is not None:
         raise ValueError("mass_kg scales every body; use battery_kg alone to "
                          "change just the pack")
     key = (str(xml), wide, mass_kg, torque_nm, timestep, roll_torque_nm,
-           battery_kg)
+           battery_kg, armature)
     if key not in _MODEL_CACHE:
         if battery_kg is not None:
             model = mujoco.MjModel.from_xml_string(
@@ -129,20 +131,39 @@ def _load_model(xml: Path, wide: bool, mass_kg: float | None = None,
             for n in ("roll_l", "roll_r"):
                 model.actuator_forcerange[model.actuator(n).id] = \
                     [-roll_torque_nm, roll_torque_nm]
+        if armature is not None:  # reflected rotor inertia of the servo + gears
+            for j in range(model.njnt):
+                if model.jnt_type[j] != mujoco.mjtJoint.mjJNT_FREE:
+                    model.dof_armature[model.jnt_dofadr[j]] = armature
         _MODEL_CACHE[key] = model
     return _MODEL_CACHE[key]
 
 
 class TarsSim:
-    """Thin wrapper around a MuJoCo model of mini TARS."""
+    """Thin wrapper around a MuJoCo model of mini TARS.
+
+    Servo realism is opt-in so the plain model stays bit-identical to the one
+    the shipped policies were trained on:
+
+    speed_torque:  clamp each MG996R's drive force to a linear speed-torque
+                   envelope (stall at zero speed, zero force at no-load speed).
+    deadband_deg:  ignore target changes smaller than this (deg).
+    backlash_deg:  gear hysteresis on the joint target (deg of lost motion
+                   on every reversal).
+    armature:      joint armature (kg m^2) - the reflected rotor inertia.
+    """
 
     def __init__(self, xml: Path = XML, wide: bool = False,
                  mass_kg: float | None = None, torque_nm: float | None = None,
                  timestep: float | None = None,
                  roll_torque_nm: float | None = None,
-                 battery_kg: float | None = None):
+                 battery_kg: float | None = None,
+                 speed_torque: bool = False,
+                 deadband_deg: float = 0.0,
+                 backlash_deg: float = 0.0,
+                 armature: float | None = None):
         self.model = _load_model(xml, wide, mass_kg, torque_nm, timestep,
-                                 roll_torque_nm, battery_kg)
+                                 roll_torque_nm, battery_kg, armature)
         self.data = mujoco.MjData(self.model)
         self.wide = wide
         self.torso_id = self.model.body("torso").id
@@ -172,6 +193,23 @@ class TarsSim:
         self.delay_steps = 1          # 20 ms at 50 Hz
         self._ctrl_prev = np.zeros(self.model.nu)
         self._delay: deque = deque()
+
+        # optional servo non-idealities (all off by default)
+        self.speed_torque = speed_torque
+        self.act_jnt = np.array([self.model.actuator_trnid[i, 0]
+                                for i in range(self.model.nu)])
+        self.act_qadr = self.model.jnt_qposadr[self.act_jnt]
+        self.act_kp = self.model.actuator_gainprm[:, 0].copy()
+        # stall force is the actuator's own limit; the MG996R spends it
+        # linearly down to ~5.9 rad/s no-load. Only the rotary servos get the
+        # envelope: the lift is a rack with its own force limit, not a servo.
+        self.stall_force = np.abs(self.model.actuator_forcerange).max(axis=1)
+        hinge = self.model.jnt_type[self.act_jnt] == mujoco.mjtJoint.mjJNT_HINGE
+        self.no_load_speed = np.where(hinge, 5.9, np.inf)
+        self.deadband = math.radians(deadband_deg)
+        self.backlash = math.radians(backlash_deg)
+        self._target = np.zeros(self.model.nu)
+        self._backlash_eff = np.zeros(self.model.nu)
         self.standing_z = NOMINAL_Z
 
     # ---------------------------------------------------------------- basics
@@ -184,6 +222,8 @@ class TarsSim:
         self.standing_z = float(pos[2])   # what the legs actually hold it at
         self._ctrl_prev = np.zeros(self.model.nu)
         self._delay.clear()
+        self._target = np.zeros(self.model.nu)
+        self._backlash_eff = np.zeros(self.model.nu)
         return self.obs()
 
     def set_ctrl(self, lift_l: float, lift_r: float, swing_l: float, swing_r: float,
@@ -201,8 +241,54 @@ class TarsSim:
         self._delay.append(self._ctrl_prev.copy())
         while len(self._delay) > self.delay_steps + 1:
             self._delay.popleft()
-        self.data.ctrl[:] = self._delay[0]
-        mujoco.mj_step(self.model, self.data, nstep=self.n_sub)
+        target = self._servo_target(self._delay[0])
+        self.data.ctrl[:] = target
+        if not self.speed_torque:
+            mujoco.mj_step(self.model, self.data, nstep=self.n_sub)
+            return
+        for _ in range(self.n_sub):
+            self.data.ctrl[:] = self._torque_speed_target(target)
+            mujoco.mj_step(self.model, self.data)
+        self.data.ctrl[:] = target
+
+    def _servo_target(self, target: np.ndarray) -> np.ndarray:
+        """Apply gear backlash (hysteresis) then the servo deadband.
+
+        Backlash: the output only follows once the input leaves a band of
+        width ``backlash`` around the last output, so each reversal loses that
+        much motion. Deadband: a target move smaller than ``deadband`` is not
+        resolved and the previous target is held.
+        """
+        if self.backlash > 0:
+            half = 0.5 * self.backlash
+            hi = self._backlash_eff + half
+            lo = self._backlash_eff - half
+            self._backlash_eff = np.where(target > hi, target - half,
+                                          np.where(target < lo, target + half,
+                                                   self._backlash_eff))
+        else:
+            self._backlash_eff = target
+        if self.deadband > 0:
+            moved = np.abs(self._target - self._backlash_eff) >= self.deadband
+            self._target = np.where(moved, self._backlash_eff, self._target)
+        else:
+            self._target = self._backlash_eff
+        return self._target.copy()
+
+    def _torque_speed_target(self, target: np.ndarray) -> np.ndarray:
+        """Position targets whose P error is capped by the speed-torque curve.
+
+        Rather than clipping ``actuator_force`` after the fact (MuJoCo
+        recomputes it every step), the error the servo sees is limited so
+        ``kp * error`` never exceeds the force the motor can make at the
+        current joint speed: tau(v) = tau_stall * max(0, 1 - |v|/v_noload).
+        The ``kv`` damping term stays as-is (it only brakes the joint).
+        """
+        q = self.data.qpos[self.act_qadr]
+        speed = np.abs(self.data.qvel[self.act_dof])
+        frac = np.clip(1.0 - speed / self.no_load_speed, 0.0, 1.0)
+        err_max = self.stall_force * frac / np.maximum(self.act_kp, 1e-9)
+        return q + np.clip(target - q, -err_max, err_max)
 
     # ---------------------------------------------------------------- state
     def pose(self):
@@ -373,10 +459,35 @@ class TarsEnv:
                  obs_features: str = "full",
                  roll_torque_nm: float | None = None,
                  battery_kg: float | None = None,
-                 upright_steps: int = 5, fallen_max_up: float = 0.3):
+                 speed_torque: bool = False, deadband_deg: float = 0.0,
+                 backlash_deg: float = 0.0, armature: float | None = None,
+                 upright_steps: int = 5, fallen_max_up: float = 0.3,
+                 latency_range: tuple[int, int] | None = None,
+                 noise_scale: float = 1.0,
+                 torque_range: tuple[float, float] | None = None,
+                 jitter_scale: float = 1.0):
         self.sim = TarsSim(mass_kg=mass_kg, torque_nm=torque_nm,
                            roll_torque_nm=roll_torque_nm,
-                           battery_kg=battery_kg)
+                           battery_kg=battery_kg, speed_torque=speed_torque,
+                           deadband_deg=deadband_deg,
+                           backlash_deg=backlash_deg, armature=armature)
+        # Domain randomization, all off by default (backward compatible).
+        # A torque range rewrites the actuator force limits every episode, so
+        # this env gets its own model instead of the shared cache entry.
+        if torque_range is not None:
+            self.sim.model = copy.deepcopy(self.sim.model)
+            self.sim.data = mujoco.MjData(self.sim.model)
+        self.latency_range = latency_range
+        self.noise_scale = float(noise_scale)
+        self.torque_range = torque_range
+        self.jitter_scale = float(jitter_scale)
+        self._base_delay = self.sim.delay_steps
+        self._base_forcerange = self.sim.model.actuator_forcerange.copy()
+        # nominal swing torque, used as the reference for the sampled range
+        self._base_torque_nm = float(np.abs(self._base_forcerange[2:]).max())
+        self.delay_steps = self._base_delay
+        self.torque_mult = 1.0
+        self.torque_nm = self._base_torque_nm
         self.max_steps = max_steps
         self.n_steps = 0
         self.task = task
@@ -414,17 +525,36 @@ class TarsEnv:
         self.n_steps = 0
         self.sim.reset()
         r = rng or self.rng
+        # Resample domain randomization once per episode from the seeded rng,
+        # so a run stays reproducible per seed.
+        self.delay_steps = self._base_delay
+        if self.latency_range is not None:
+            lo, hi = self.latency_range
+            self.delay_steps = int(r.integers(lo, hi + 1))
+        self.sim.delay_steps = self.delay_steps
+        if self.torque_range is not None:
+            lo, hi = self.torque_range
+            self.torque_nm = float(r.uniform(lo, hi))
+            self.torque_mult = (self.torque_nm / self._base_torque_nm
+                                if self._base_torque_nm > 0 else 1.0)
+            fr = self._base_forcerange.copy()
+            fr[2:, :] *= self.torque_mult     # swing + hip roll servos
+            self.sim.model.actuator_forcerange[:] = fr
+        else:
+            self.torque_nm = self._base_torque_nm
+            self.torque_mult = 1.0
         if self.task == "getup":
             self._reset_fallen(r)
         elif randomize:
             d = self.sim.data
+            j = self.jitter_scale
             for name in ("swing_l", "swing_r"):
-                d.qpos[self.sim._qpos[name]] += r.uniform(-0.03, 0.03)
+                d.qpos[self.sim._qpos[name]] += r.uniform(-0.03 * j, 0.03 * j)
             for name in ("lift_l", "lift_r"):
-                d.qpos[self.sim._qpos[name]] += r.uniform(-0.002, 0.002)
-            d.qpos[0] += r.uniform(-0.002, 0.002)
-            d.qpos[2] += r.uniform(-0.003, 0.003)
-            d.qvel[:] += r.uniform(-0.01, 0.01, size=d.qvel.shape)
+                d.qpos[self.sim._qpos[name]] += r.uniform(-0.002 * j, 0.002 * j)
+            d.qpos[0] += r.uniform(-0.002 * j, 0.002 * j)
+            d.qpos[2] += r.uniform(-0.003 * j, 0.003 * j)
+            d.qvel[:] += r.uniform(-0.01 * j, 0.01 * j, size=d.qvel.shape)
             mujoco.mj_forward(self.sim.model, d)
         # Fresh noise sequence per episode: IMU bias starts somewhere
         # non-zero and drifts, plus white noise on every channel.
@@ -474,14 +604,15 @@ class TarsEnv:
         base = self.sim.obs(pose).astype(np.float64)
         if self.sensor_noise:
             r = self.noise_rng
-            self.gyro_bias += r.normal(0, 2e-5)          # bias random walk
-            base[1] += self.gyro_bias + r.normal(0, 0.01)  # pitch
-            base[2] += r.normal(0, 0.05)                   # pitch rate
-            base[3] += r.normal(0, 0.01)                   # roll
-            base[4] += r.normal(0, 0.05)                   # roll rate
-            base[5:11] += r.normal(0, 0.005, 6)            # joint positions
-            base[11:17] += r.normal(0, 0.02, 6)            # joint velocities
-            base[17:20] += r.normal(0, 0.02, 3)            # root velocity
+            s = self.noise_scale
+            self.gyro_bias += r.normal(0, 2e-5 * s)        # bias random walk
+            base[1] += self.gyro_bias + r.normal(0, 0.01 * s)  # pitch
+            base[2] += r.normal(0, 0.05 * s)                   # pitch rate
+            base[3] += r.normal(0, 0.01 * s)                   # roll
+            base[4] += r.normal(0, 0.05 * s)                   # roll rate
+            base[5:11] += r.normal(0, 0.005 * s, 6)            # joint positions
+            base[11:17] += r.normal(0, 0.02 * s, 6)            # joint velocities
+            base[17:20] += r.normal(0, 0.02 * s, 3)            # root velocity
         if self.obs_feedback == "commanded":
             # no encoders: the policy only knows what it asked for
             base[5:11] = self._last_ctrl

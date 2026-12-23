@@ -126,5 +126,33 @@ pen = min((float(sim.data.contact[i].dist) for i in range(sim.data.ncon)),
 check("contact penetration", pen > -0.0005,
       f"min contact dist = {pen * 1000:.2f} mm (want < 0.5 mm)")
 
+# 9. optional servo non-idealities ----------------------------------------
+sim = TarsSim(speed_torque=True)
+sim.reset()
+sim.data.qvel[:] = 0
+sim.data.qvel[sim._dof["swing_l"]] = 3.0
+tgt = np.zeros(sim.model.nu)
+tgt[2] = 1.0
+q = sim.data.qpos[sim._qpos["swing_l"]]
+tau = (sim._torque_speed_target(tgt)[2] - q) * sim.act_kp[2]
+want = 1.08 * (1 - 3.0 / 5.9)
+check("speed-torque envelope", abs(tau - want) < 0.02,
+      f"tau(3 rad/s)={tau:.2f} Nm  expect={want:.2f} Nm")
+
+sim = TarsSim(backlash_deg=2.0)
+sim.reset()
+up, down = np.zeros(sim.model.nu), np.zeros(sim.model.nu)
+up[2], down[2] = 0.5, -0.5
+a = sim._servo_target(up)[2]
+b = sim._servo_target(down)[2]
+lost = (0.5 - a) + (b + 0.5)
+check("backlash hysteresis", abs(lost - math.radians(2.0)) < 1e-6,
+      f"lost motion on reversal = {math.degrees(lost):.2f} deg")
+
+sim = TarsSim(armature=0.02)
+check("reflected armature", np.allclose(sim.model.dof_armature[6:], 0.02),
+      f"armature = {sim.model.dof_armature[6:].max():.3f} kg m^2 "
+      f"(default 0.002)")
+
 print(f"\n{sum(results)}/{len(results)} checks passed")
 sys.exit(0 if all(results) else 1)
