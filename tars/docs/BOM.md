@@ -45,6 +45,7 @@ Print: [Delphant print-in-place TARS](https://www.printables.com/model/225002-ta
 | LiPo safe bag | 1 | $14.99 | [B07KZQZBN2](https://www.amazon.com/dp/B07KZQZBN2) | Charge in it, never unattended |
 | 5 V buck (Mini560 10-pack) | 1 | $9.99 | [B0CWL8YMRZ](https://www.amazon.com/dp/B0CWL8YMRZ) | Fine for a Zero; a Pi 5 wants a PD supply |
 | 6 V UBEC (servo rail) | 1 | $19.99 | [B071CHGWRM](https://www.amazon.com/dp/B071CHGWRM) | **6 A continuous / 10 A peak** - six MG996R can pull 8-15 A, stagger moves |
+| 30-40 mm 5 V fan | 1 | ~$4 | [search](https://www.amazon.com/s?k=30mm+5v+fan) | Thermal audit: UBEC hotspot is 60-100 K above ambient sealed; chimney vents alone remove only 1-2 W, the fan removes >10 W |
 | XT60 connectors | 12 pairs | $6.99 | [B0DPBP1N59](https://www.amazon.com/dp/B0DPBP1N59) | Amass, not clones; add a switch separately |
 | 1000 uF cap | 10 | $5.49 | [B0B63CCQ2N](https://www.amazon.com/dp/B0B63CCQ2N) | Low-ESR better: [B0F8C1VMT6](https://www.amazon.com/dp/B0F8C1VMT6) |
 
@@ -67,7 +68,8 @@ Print: [Delphant print-in-place TARS](https://www.printables.com/model/225002-ta
 | Part | Qty | Price | Verified listing | Notes |
 |---|---|---|---|---|
 | PETG filament 1 kg | 1 | $18.99 | [B0HMRN8NV1](https://www.amazon.com/dp/B0HMRN8NV1) | |
-| TPU 95A 250 g | 1 | $8.99 | [B0FMRJN1MN](https://www.amazon.com/dp/B0FMRJN1MN) | Feet, flexors, pads |
+| TPU 95A 250 g | 1 | $8.99 | [B0FMRJN1MN](https://www.amazon.com/dp/B0FMRJN1MN) | Feet, flexors, pads. TPU 85A walks better on hard/smooth floors (75% vs 60% avg survival in sim) if you can get it |
+| Anti-slip rubber pad | 1 sheet | ~$2 | [search](https://www.amazon.com/s?k=anti-slip+rubber+pad+sheet) | Best sim foot material (85% avg survival): glue 2-3 mm onto a PETG foot core |
 
 ## Tools (buy once)
 

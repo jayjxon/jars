@@ -212,3 +212,63 @@ quiet otherwise.
 - **Print structural parts in PETG, feet in TPU.** PLA joints creep and snap.
 - **Search links in the BOM, not ASINs.** Product IDs rot; searches survive.
 - **Mock modes everywhere.** You can develop the whole stack with no API key.
+
+## 2026-12-23 - audit round (results critically re-checked)
+
+**The 0.458 m/s walker was an actuator artifact.** The 95%-survival gSDE policy
+peaks at 4-5 rad/s joint speed against the MG996R's 5.9 rad/s no-load speed,
+and the default model has no speed-torque envelope. With `speed_torque=True`
+it falls immediately and settles at ~0.12 m/s - the same ~0.10 m/s documented
+for comparable TARS builds. It is genuine alternating walking (stance foot
+moves 13% of the torso speed, no belly contact, strict fall test identical),
+but a 10%-flight-phase hop, and it needs friction >= nominal.
+
+**Servo realism, replayed** (`forward_ars16_basic`, 20 episodes): baseline
+45% / 0.609 m; speed-torque alone: 100% survive but 0.013 m (it degenerates
+to standing); deadband 1.5 deg: 80% / 0.576 m; backlash 1.5 deg: 75% / 0.569 m;
+armature 0.01: 5% / 0.201 m. Deadband+backlash are safe defaults; speed-torque
+and inertia must be trained against, not switched on afterwards.
+
+**Surfaces** (TPU 95A; stock effective mu = 1.2 is optimistic vs every real
+surface): ppo_v2_t20 survives 60% on hardwood, 50% carpet, 40% concrete, 25%
+plastic/tile, 5% glass; the ARS survivor stays upright on low mu but barely
+moves. It genuinely walks only on high-friction, fairly hard surfaces.
+Training should randomize mu ~0.3-1.0, contact compliance, noise, and torque
+0.8-2.0.
+
+**Foot material**: composite foot (PETG core + 2-3 mm pad) - anti-slip rubber
+pad (85% avg survival) or TPU 85A (75%, best on glass) beat TPU 95A (60%,
+best on carpet). EVA/felt/bare PETG are out.
+
+**Thermal**: ~4.5 W inside the torso at walking load (~10.5 W worst). The 6 V
+UBEC hotspot runs 60-100 K above ambient sealed; the LiPo must stay <45 C.
+Must: chimney vents + UBEC heatsink. Should: 30-40 mm 5 V fan, Pi heatsink,
+servo/torso TPU isolation.
+
+**Fragility of the best 2 Nm policy**: +20 ms latency -> 10% survival (+40 ms
+-> 0%); 2x sensor noise -> 10%; 1.5 Nm torque -> 15%; 2x start jitter -> 15%;
+friction 0.6x -> distance -43%. Randomize latency (20-60 ms), noise (2-4x) and
+torque (1.5-2.0) first - they are guaranteed on hardware.
+
+**Evaluation protocol**: 20 episodes cannot resolve survival (16% power).
+Use >=100 episodes for distance, ~173/arm for 45% vs 60% survival, >=3 training
+seeds for ranking, and `eval_report.py` (bootstrap CI + Welch/Fisher).
+
+**Architecture research**: run gSDE, 128x128 MLP, phase harmonics first; skip
+LSTM. **DR research**: warm-started linear curriculum (0->full over ~40%),
+first run randomizes latency+noise+torque only.
+
+**Battery**: 5200 mAh ~1.6 h walking / ~1.4 h charge; 2200 mAh ~0.7 h. A lighter
+pack does NOT speed up the trained policy (185 g battery: 0.179 vs 0.261 m/s).
+
+**Features**: getup ARS failed (2% success, 1/50); PPO getup retrained. Turn
+task trains a differential gait (no yaw DoF exists). Fall stop: 6 real bugs
+fixed (no latch, no hysteresis, servos stayed powered, dead-IMU blind walk, no
+low-voltage cutoff, queries re-engaging servos) - 26/26 host checks pass, IMU
+signs still need bench calibration. No push recovery: a 3 N s shove -> 0%
+survival, and after a fall the robot just lies there (getup is the multiplier).
+
+**Retract**: ppo_real_t20's "0.21 m" eval ran on the wrong model (fixed in
+bc9d1a3); it fails on both models (0% survive, 0.21-0.24 m), so it is simply
+not a walker. The eval path now forwards every env option, seeded and
+randomized like training.
