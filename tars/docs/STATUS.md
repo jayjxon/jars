@@ -12,7 +12,7 @@ were active on the machines. Hardware is not built.
 | Benchmark `benchmark_policy.py`, `eval_report.py` | Replayed `ppo_v2_t20` today: 3.122 m survived; 10-ep benchmark 60%, 2.395 m (matches docs); bootstrap/Wilson CIs. | 20-episode default is still noisy; no regression test pins results. |
 | Servo realism + DR | speed-torque/deadband/backlash/armature and latency/noise/torque/jitter flags exist; physics checks cover the servo models. | Shipped policies trained with them **off**: `ppo_v2_t20` scored 0/10 surviving with realism on (`--speed-torque --deadband 2 --backlash 2 --armature 0.02`) vs 6/10 off; values are untuned guesses. |
 | Getup / self-right | `getup` task, `getup_benchmark.py`, `self_right.py` implemented. | Never trained: no getup policy, the robot cannot get up. |
-| Firmware POLICY `firmware/tars_gait/` | Policy runtime host-compiled today with a generated `ppo_v2_t20` header (g++ OK); linear/binned/MLP runner; FALL STOP. | Never compiled for ESP32 (no toolchain on host or in `flake.nix`); `policy.h` absent. **MLP path ignores `obs_mean`/`obs_std`** (linear normalizes), so PPO runs differently than in sim; contact/root-velocity/height channels are zeros. |
+| Firmware POLICY `firmware/tars_gait/` | Policy runtime host-compiled with a generated `ppo_v2_t20` header (g++ OK); linear/binned/MLP runner; FALL STOP. **Compiles clean for ESP32-S3** with arduino-cli + esp32 core 4.0.0 (3 FQBNs incl. N16R8 and the encoder/INA226 paths; 11% flash, 7% RAM). | `policy.h` absent; **MLP path ignores `obs_mean`/`obs_std`** (linear normalizes), so PPO runs differently than in sim; contact/root-velocity/height channels are zeros. Flashing and all servo/IMU calibration need hardware. |
 | Encoders | AS5600-over-TCA9548A code, backlash/stuck reporting, per-joint fallback. | Never run on hardware; `ENC_ZERO_DEG`/`ENC_SIGN`/`ENC_SCALE` are 0/1; WIRING.md has no mux section. |
 | IMU / fall stop | MPU6050 init, complementary filter, 30° FALL STOP. | Never run on hardware; axis signs are placeholders; accepts WHO_AM_I 0x68/0x70/0x98 (MPU6500 yes, ICM-20948 no). |
 | Brain `gemini_live.py` | REST text, Live file-stream and mock modes implemented. | Verified only in mock; no real-key run recorded. `--live` takes a 16 kHz wav, not a mic; no AEC, wake word or VAD. `requests`/`websockets`/`pyserial` absent from `.venv`. |
@@ -62,7 +62,7 @@ stack, FSR/INA226, Pi 5.
 1. [MISSING] Walking-frame CAD/STLs; freeze dimensions from `tars.xml`.
 2. [MISSING] Assembly guide: print orientation, inserts, axle/bearing stack, servo mounts, encoder magnets.
 3. [PARTIAL] Servo bench calibration (WIRING covers swing/lift neutral only; roll and a calibration record missing).
-4. [MISSING] ESP32 toolchain + flashing procedure (arduino-cli, esp32 core, PWM Servo library).
+4. [DONE - compile only] ESP32 toolchain: arduino-cli (nix) + esp32 core 4.0.0 + Adafruit PWM library, project-local `.arduino/`; sketch compiles. Flashing procedure still missing.
 5. [PARTIAL] Policy generation (`gen_policy_header.py` works; fix MLP normalization first).
 6. [PARTIAL] Power tree (diagram exists; fuse/switch parts and bench-PSU steps missing).
 7. [MISSING] First-boot bring-up: Pi image, UART (shared with USB), `TILT`, `ENC`, `STOP`, `POLICY` on blocks.
