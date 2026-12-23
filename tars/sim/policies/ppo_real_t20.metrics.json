@@ -1,0 +1,8 @@
+{
+  "distance_m": 0.21,
+  "survived": false,
+  "max_servo_load": 1.0,
+  "pct_over_70_load": 23.4,
+  "action_jerk": 2.492,
+  "pitch_std_deg": 14.1
+}

@@ -94,3 +94,47 @@ for `full`, and the clock is always last (1 Hz, from the tick counter).
 | 3 root linear velocities | not measured: 0 |
 | foot contacts | not measured (no switches fitted): 0 |
 | clock sin/cos | measured: firmware tick counter |
+
+## FALL STOP
+
+The safety path latches. Tilt above 30 deg for 100 ms (debounce), an IMU that
+goes silent for 200 ms while moving, or a servo-rail voltage below 6 V for
+500 ms trips `FALL STOP <reason>`, stops the gait and any policy, and releases
+all six servo outputs (no holding torque, so a fallen robot cannot stall a
+servo and strip its gears). It stays latched until an explicit `CLEAR`, and
+`CLEAR` is refused until tilt is back under 15 deg (hysteresis) and the rail
+is healthy. `WALK`/`POLICY` answer `FALL LATCHED` meanwhile. After a trip the
+robot goes limp and drops - do not test it at the edge of a table.
+
+Optional servo-rail monitor: an INA226 (default address 0x40 collides with the
+PCA9685, strap A0 high for 0x41), enabled with `TARS_INA226=1`. `LOW_BATT_V`
+in the sketch sets the cutoff.
+
+Host test (no ESP32 toolchain, real sketch against Arduino/Wire/PCA9685 stubs):
+`make -C tars/firmware/tars_gait/test run`.
+
+## FALL STOP bench procedure (real hardware)
+
+1. **Axes first.** Robot level on a stand, `TILT` should read about `0.0 0.0`.
+   Tilt it nose-down: pitch must move in the direction the simulator calls
+   forward lean. Roll right: roll must follow. If not, fix `ACC_*_SIGN` / the
+   axis mapping (the calibration list is next to the constants in the sketch).
+2. **Gyro sign.** Rotate by hand and watch `TILT`: the filtered angle must
+   track the real angle and settle when you stop. A sign error makes it run
+   away; a drifting value at rest means gyro bias.
+3. **Latch.** `WALK`, then tilt the robot by hand past ~30 deg (measure with a
+   phone inclinometer). Expect `FALL STOP TILT` within ~0.1 s, the gait to
+   stop, and no further motion. `WALK` now answers `FALL LATCHED`.
+4. **Hysteresis.** Hold it at ~20 deg and send `CLEAR`: `CLEAR REFUSED TILT`.
+   Set it upright (<15 deg), `CLEAR`: `CLEAR OK` and the servos re-engage.
+5. **Servo power (multimeter).** Put the meter in series with the 6 V servo
+   rail (or a clamp meter around it). While walking, current pulses with the
+   gait. After `FALL STOP`, current must fall to the PCA9685/servo idle draw
+   (a few mA) and every leg must be back-drivable by hand. If current stays
+   high or a leg resists, a channel is still driven - that is the gear-strip
+   failure this path exists to prevent.
+6. **IMU failure.** While walking, unplug the MPU6050: after ~200 ms expect
+   `FALL STOP IMU` and released servos.
+7. **Low battery (INA226 fitted).** `TARS_INA226=1`, bench supply on the servo
+   rail. Walk, then lower the supply under `LOW_BATT_V`: expect `FALL STOP
+   BATTERY` after ~0.5 s. `CLEAR` stays refused until the voltage is back.

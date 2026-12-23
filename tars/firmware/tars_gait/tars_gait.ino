@@ -13,6 +13,7 @@
  * Serial protocol (115200 baud, newline terminated)
  *   WALK F / WALK B      start the gait forward / backward
  *   STOP                 stop and return to the neutral pose
+ *   CLEAR                clear a latched FALL STOP (only once upright)
  *   POSE <sl> <sr>       swing angles in degrees, +/-166, takes over from gait
  *   LIFT <mm>            swing-leg lift in mm, +/-25, takes over from gait
  *   ROLL <rl> <rr>       hip roll in degrees: left -8..28.6, right -28.6..8
@@ -126,6 +127,19 @@ bool imuOk = false;
 float tiltPitch = 0, tiltRoll = 0;
 float gyroPitchDps = 0, gyroRollDps = 0;  // last gyro rates, deg/s
 unsigned long lastImuUs = 0;
+unsigned long lastImuOkMs = 0;           // last successful IMU read
+
+// Fall-stop safety state. A trip latches: it clears only with an explicit
+// CLEAR command, and only once the robot is back inside the hysteresis band.
+constexpr float FALL_TRIP_DEG = 30.0f;   // trip above this tilt
+constexpr float FALL_CLEAR_DEG = 15.0f;   // ...clear only below this (hysteresis)
+constexpr unsigned long FALL_TRIP_MS = 100;   // must stay over this long (debounce)
+constexpr unsigned long IMU_STALE_MS = 200;   // IMU silent while moving -> stop
+
+bool fallLatched = false;
+bool servosLimp = false;                 // all servo outputs off after a trip
+unsigned long tiltOverSince = 0, battLowSince = 0;
+float batteryVolts = -1.0f;              // < 0: not measured (INA226 optional)
 
 void mpuWrite(uint8_t reg, uint8_t value) {
   Wire.beginTransmission(MPU_ADDR);
@@ -147,7 +161,20 @@ bool mpuInit() {
   return true;
 }
 
-// Bench-calibrate: tilt the robot forward and check the TILT output.
+// IMU mounting/axis calibration - every sign below is a placeholder until it
+// is checked on the real robot (bench procedure in tars/firmware/README.md):
+//   1. Which MPU axis is pitch. Here ax feeds pitch and ay/az feed roll; if the
+//      board is mounted rotated, change atan2(ax, ...) and the gx/gy mapping
+//      in imuTick().
+//   2. ACC_PITCH_SIGN: tilt the robot nose-down and confirm TILT pitch has the
+//      same sign the simulator uses for a forward lean.
+//   3. ACC_ROLL_SIGN: same for leaning right, and confirm level ground reads
+//      ~0/0 (MPU6050 has fixed offsets, no auto-zero).
+//   4. GYRO_PITCH_SIGN / GYRO_ROLL_SIGN: rotate by hand; with the wrong sign
+//      the complementary filter diverges instead of tracking the accel angle.
+//   5. Gyro bias: stationary gyro must read ~0 dps or the tilt estimate drifts.
+//   6. The 30 deg trip angle, measured against a phone inclinometer in the
+//      final mounted geometry (the threshold is in tilt degrees, not radians).
 constexpr float ACC_PITCH_SIGN = -1.0f;  // standard MPU axes read -pitch
 constexpr float GYRO_PITCH_SIGN = 1.0f;
 constexpr float ACC_ROLL_SIGN = 1.0f;
@@ -160,7 +187,15 @@ int16_t readWord() {
 }
 
 void imuTick() {
-  if (!imuOk) return;
+  if (!imuOk) {
+    // Retry a missing IMU about once a second (hot-plug / loose connector).
+    static unsigned long lastTry = 0;
+    if (millis() - lastTry < 1000) return;
+    lastTry = millis();
+    imuOk = mpuInit();
+    if (!imuOk) return;
+    lastImuUs = micros();
+  }
   unsigned long now = micros();
   float dt = (now - lastImuUs) / 1e6f;
   if (dt < 0.005f) return;  // cap at 200 Hz
@@ -171,6 +206,7 @@ void imuTick() {
   Wire.write(0x3B);  // ACCEL_XOUT_H, 14 bytes
   Wire.endTransmission(false);
   if (Wire.requestFrom((uint8_t)MPU_ADDR, (uint8_t)14) != 14) return;
+  lastImuOkMs = millis();
 
   int16_t ax = readWord();
   int16_t ay = readWord();
@@ -193,16 +229,82 @@ void imuTick() {
   tiltRoll = 0.98f * (tiltRoll + rollRate * dt) + 0.02f * accRoll;
 }
 
+// ------------------------------------------------------- servo-rail power
+// Optional INA226 on the 6 V servo rail. Its default address 0x40 is the
+// PCA9685, so strap A0 high to move it to 0x41. Set TARS_INA226=1 to read it.
+#ifndef TARS_INA226
+#define TARS_INA226 0
+#endif
+constexpr uint8_t INA226_ADDR = 0x41;
+constexpr float LOW_BATT_V = 6.0f;  // cut drive below this (0 disables)
+constexpr unsigned long BATT_TRIP_MS = 500;
+
+void batteryTick() {
+#if TARS_INA226
+  static unsigned long last = 0;
+  if (millis() - last < 100) return;
+  last = millis();
+  Wire.beginTransmission(INA226_ADDR);
+  Wire.write((uint8_t)0x02);  // bus voltage, 1.25 mV LSB
+  if (Wire.endTransmission(false) != 0) return;
+  if (Wire.requestFrom((uint8_t)INA226_ADDR, (uint8_t)2) != 2) return;
+  uint16_t raw = ((uint16_t)Wire.read() << 8) | Wire.read();
+  batteryVolts = raw * 1.25e-3f;
+#endif
+}
+
+// FALL STOP is armed whenever the firmware moves the robot on its own.
+bool motionActive() {
+  return walking || policyActive || gesture >= 0;
+}
+
+void tripFall(const char *reason) {
+  walking = false;
+  policyActive = false;
+  gesture = -1;
+  manSwingL = manSwingR = 0;
+  manLift = 0;
+  manRollL = manRollR = 0;
+  servosLimp = true;  // drop drive: a stalled servo can strip gears
+  if (!fallLatched) {
+    fallLatched = true;
+    Serial.print("FALL STOP ");
+    Serial.println(reason);
+  }
+}
+
 void fallCheck() {
-  if (!imuOk || !(walking || policyActive)) return;
-  if (fabs(tiltPitch) > 30.0f || fabs(tiltRoll) > 30.0f) {
-    walking = false;
-    policyActive = false;
-    gesture = -1;
-    manSwingL = manSwingR = 0;
-    manLift = 0;
-    manRollL = manRollR = 0;
-    Serial.println("FALL STOP");
+  unsigned long now = millis();
+
+  // IMU missing or silent while moving: the robot is blind, so stop.
+  bool imuFresh = imuOk && (now - lastImuOkMs) <= IMU_STALE_MS;
+  if (motionActive() && !imuFresh) {
+    tripFall("IMU");
+    return;
+  }
+  if (!imuFresh) return;
+
+  // Tilt: trip only after FALL_TRIP_MS above the threshold (one noisy sample
+  // must not stop the gait), and clear only below FALL_CLEAR_DEG on CLEAR.
+  bool over = fabs(tiltPitch) > FALL_TRIP_DEG || fabs(tiltRoll) > FALL_TRIP_DEG;
+  if (over) {
+    if (tiltOverSince == 0) tiltOverSince = now;
+  } else {
+    tiltOverSince = 0;
+  }
+  if (!fallLatched && over && now - tiltOverSince >= FALL_TRIP_MS) {
+    tripFall("TILT");
+  }
+
+  // Servo rail sagging: cut drive before the servos brown out and stall.
+  bool low = batteryVolts >= 0.0f && batteryVolts < LOW_BATT_V;
+  if (low) {
+    if (battLowSince == 0) battLowSince = now;
+  } else {
+    battLowSince = 0;
+  }
+  if (!fallLatched && low && now - battLowSince >= BATT_TRIP_MS) {
+    tripFall("BATTERY");
   }
 }
 
@@ -375,6 +477,13 @@ void reportEncoders() {
 #endif  // TARS_ENCODERS
 
 void writeServos() {
+  // After a fall, drop drive to every servo instead of holding a pose: a
+  // servo stalled against the ground can strip its gears. CLEAR re-engages.
+  if (servosLimp) {
+    for (uint8_t ch = CH_LIFT_L; ch <= CH_ROLL_R; ch++) pwm.setPWM(ch, 0, 0);
+    return;
+  }
+
   int liftL = LIFT_NEUTRAL + (int)(curLiftL / LIFT_LIMIT_MM * (LIFT_MAX - LIFT_NEUTRAL));
   int liftR = LIFT_NEUTRAL + (int)(curLiftR / LIFT_LIMIT_MM * (LIFT_MAX - LIFT_NEUTRAL));
 
@@ -557,11 +666,19 @@ void handleLine(String line) {
   line.trim();
   if (line.length() == 0) return;
 
-  lastMotion = millis();
-  servosReleased = false;
+  // Queries must not re-engage released servos or count as motion.
+  bool query = line == "TILT" || line == "OBS" || line == "ENC";
+  if (!query) {
+    lastMotion = millis();
+    servosReleased = false;
+  }
 
   if (line == "POLICY" || line == "POLICY START") {
 #if TARS_HAS_POLICY
+    if (fallLatched) {
+      Serial.println("FALL LATCHED");
+      return;
+    }
     policyActive = true;
     walking = false;
     gesture = -1;
@@ -574,6 +691,22 @@ void handleLine(String line) {
     manSwingL = manSwingR = 0;
     manLift = 0;
     manRollL = manRollR = 0;
+  } else if (line == "CLEAR") {
+    // The only way out of a fall latch: explicit, and only when the robot is
+    // back inside the hysteresis band with a healthy servo rail.
+    if (!fallLatched) {
+      Serial.println("CLEAR OK");
+    } else if (fabs(tiltPitch) > FALL_CLEAR_DEG || fabs(tiltRoll) > FALL_CLEAR_DEG) {
+      Serial.println("CLEAR REFUSED TILT");
+    } else if (batteryVolts >= 0.0f && batteryVolts < LOW_BATT_V) {
+      Serial.println("CLEAR REFUSED BATTERY");
+    } else {
+      fallLatched = false;
+      servosLimp = false;
+      tiltOverSince = 0;
+      battLowSince = 0;
+      Serial.println("CLEAR OK");
+    }
   } else if (line == "OBS") {
 #if TARS_HAS_POLICY
     float obs[POLICY_OBS];
@@ -594,12 +727,20 @@ void handleLine(String line) {
     Serial.println("ENC OFF");
 #endif
   } else if (line == "WALK" || line == "WALK F") {
+    if (fallLatched) {
+      Serial.println("FALL LATCHED");
+      return;
+    }
     policyActive = false;
     walking = true;
     reverseDir = false;
     phase = 0;
     gesture = -1;
   } else if (line == "WALK B") {
+    if (fallLatched) {
+      Serial.println("FALL LATCHED");
+      return;
+    }
     policyActive = false;
     walking = true;
     reverseDir = true;
@@ -667,6 +808,7 @@ void setup() {
   pwm.setOscillatorFrequency(27000000);
   pwm.setPWMFreq(50);
   imuOk = mpuInit();
+  lastImuOkMs = millis();
 #if TARS_ENCODERS
   encoderInit();
 #endif
@@ -684,6 +826,7 @@ void setup() {
 void loop() {
   pollSerial();
   imuTick();
+  batteryTick();
   fallCheck();
 
   unsigned long now = millis();
