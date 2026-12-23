@@ -40,6 +40,8 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0):
                 -1.0, 1.0, (self.env.act_dim,), np.float32)
 
         def reset(self, seed=None, options=None):
+            if seed is not None:
+                self.env.rng = np.random.default_rng(seed)
             return self.env.reset(randomize=self.env.randomize), {}
 
         def step(self, action):

@@ -105,5 +105,26 @@ same = bool(np.allclose(a.pose()[0], b.pose()[0], atol=0))
 check("determinism (same run twice)", same,
       f"|dx|={abs(a.pose()[0][0] - b.pose()[0][0]):.2e} m")
 
+# 7. centre of mass over the support polygon ------------------------------
+sim = TarsSim()
+sim.reset()
+mujoco.mj_forward(sim.model, sim.data)
+com = sim.data.subtree_com[0].copy()
+feet = [sim.data.geom_xpos[g] for g in sim.foot_geoms]
+xmin = min(p[0] for p in feet) - 0.045
+xmax = max(p[0] for p in feet) + 0.045
+ymin = min(p[1] for p in feet) - 0.025
+ymax = max(p[1] for p in feet) + 0.025
+inside = xmin <= com[0] <= xmax and ymin <= com[1] <= ymax
+check("CoM over support polygon", inside,
+      f"com=({com[0]:+.3f},{com[1]:+.3f})  "
+      f"support x[{xmin:.3f},{xmax:.3f}] y[{ymin:.3f},{ymax:.3f}]")
+
+# 8. contact penetration ---------------------------------------------------
+pen = min((float(sim.data.contact[i].dist) for i in range(sim.data.ncon)),
+          default=0.0)
+check("contact penetration", pen > -0.0005,
+      f"min contact dist = {pen * 1000:.2f} mm (want < 0.5 mm)")
+
 print(f"\n{sum(results)}/{len(results)} checks passed")
 sys.exit(0 if all(results) else 1)

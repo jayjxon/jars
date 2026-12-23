@@ -29,6 +29,7 @@ Print: [Delphant print-in-place TARS](https://www.printables.com/model/225002-ta
 | Part | Qty | Price | Verified listing | Notes |
 |---|---|---|---|---|
 | MG996R metal-gear servo | 6 | $17.99/4-pack | [B0BYD9M1P3](https://www.amazon.com/dp/B0BYD9M1P3) | 55 g each. Real spec: **11 kg·cm @ 6 V (~1.08 Nm)**, stall 1.4-2.5 A |
+| DS3218 servo (hip roll) | 2 | $15.99 | [search](https://www.amazon.com/s?k=ds3218+servo) | Optional 2.1 Nm for single support - MG996R is marginal at the 14 cm stance |
 | PCA9685 16-ch driver | 1 | $6.59 | [B07RMTN4NZ](https://www.amazon.com/dp/B07RMTN4NZ) | Power servos from V+ terminal, not the Pi |
 | 608ZZ bearings | 20 | $6.79 | [B07CVBSC9Y](https://www.amazon.com/dp/B07CVBSC9Y) | 2RS is better for dusty feet |
 | M3 screws + heat-set kit | 1 | $13.98 | [B0G8JLX1HR](https://www.amazon.com/dp/B0G8JLX1HR) | Add [ruthex inserts B08BCRZZS3](https://www.amazon.com/dp/B08BCRZZS3) if not included |
@@ -58,6 +59,7 @@ Print: [Delphant print-in-place TARS](https://www.printables.com/model/225002-ta
 | AS5600 magnetic encoder | 6 | $9.99/5-pack | [search](https://www.amazon.com/s?k=as5600+magnetic+encoder) | 12-bit absolute joint feedback - the cheap encoder option |
 | TCA9548A I2C mux | 1 | $5.99/2 | [search](https://www.amazon.com/s?k=tca9548a+i2c+multiplexer) | All AS5600s share address 0x36 |
 | INA226 current sensor | 1 | $9.88/2 | [search](https://www.amazon.com/s?k=ina226+current+sensor) | Servo-rail load / stall detection |
+| FSR foot switch | 2 | $6.99 | [search](https://www.amazon.com/s?k=fsr+402+force+sensor) | Contact feedback for the gait |
 | 0.96" OLED SSD1306 | 3 | $9.99 | [B0D2RMQQHR](https://www.amazon.com/dp/B0D2RMQQHR) | 0x3C or 0x3D, 128x64 or 128x32 - check before printing the mount |
 
 ### Materials

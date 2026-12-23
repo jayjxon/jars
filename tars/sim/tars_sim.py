@@ -161,8 +161,11 @@ class TarsSim:
         )
 
     def fallen(self, pose=None) -> bool:
+        """Upright test on the torso's world up-axis - catches roll-over too."""
         pos, pitch = pose or self.pose()
-        return pos[2] < 0.13 or abs(pitch) > 1.2
+        R = self.data.xmat[self.torso_id].reshape(3, 3)
+        upright = float(R[2, 2])          # world z component of the body z axis
+        return pos[2] < 0.13 or upright < 0.5
 
     def power(self) -> float:
         """Instantaneous mechanical actuator power (W) - an energy proxy."""

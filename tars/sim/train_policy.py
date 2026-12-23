@@ -201,10 +201,11 @@ def main():
             jobs = []
             for j, d in enumerate(deltas):
                 seed = args.seed * 100000 + it * 1000 + j
+                # common random numbers: both sides see the same perturbation
                 jobs.append(((A + args.noise * d).tolist(), mean.tolist(),
                              std.tolist(), seed, bins))
                 jobs.append(((A - args.noise * d).tolist(), mean.tolist(),
-                             std.tolist(), seed + 500, bins))
+                             std.tolist(), seed, bins))
             results = list(pool.map(_worker_rollout, jobs))
             r_pos, r_neg = results[0::2], results[1::2]
         else:
@@ -213,7 +214,7 @@ def main():
                 seed = args.seed * 100000 + it * 1000 + j
                 env.rng = np.random.default_rng(seed)
                 r_pos.append(rollout(env, A + args.noise * d, mean, std, steps, bins))
-                env.rng = np.random.default_rng(seed + 500)
+                env.rng = np.random.default_rng(seed)
                 r_neg.append(rollout(env, A - args.noise * d, mean, std, steps, bins))
 
         scores = np.maximum(r_pos, r_neg)
