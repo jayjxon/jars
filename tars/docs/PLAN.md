@@ -78,17 +78,35 @@ Exit check: a single leg lifts, swings and holds under its own weight.
       even with stronger servos.
     - Roll-only 2 Nm (two runs): no survivor - the torque gain comes from the
       swing actuators, not hip roll.
+  - Self-righting: new `getup` task (random fallen poses in all four
+    attitudes, potential-based upright + height reward with power/jerk
+    penalties, success = up-axis > 0.9 for 5 steps, hardware-realistic IMU +
+    joint observations with no contacts or root velocity). Tools:
+    `getup_benchmark.py` (success rate, median time, per-quadrant) and
+    `self_right.py` (getup -> walk handover). Implemented, NOT yet trained.
   - Diagnosed cause of fragility: the surviving gait runs above 70% servo
     load 72% of the time and peaks at 100% - no torque margin.
   - Sensor noise (IMU bias drift + white noise): the clean policy is fragile
     under it (baseline survives 45% of benchmark episodes), and noise-trained
     ARS converges to standing still. No robustness margin to trade.
   - PPO (stable-baselines3) with the fixed setup (per-env seeds,
-    VecNormalize, 1M steps, 4 envs): ppo_v2 survives training eval at
-    2.575 m, 92% of steps above 70% servo load; benchmark 30% survive,
+    VecNormalize, 1M steps, 4 envs): ppo_v2 (seed 0) survives training eval
+    at 2.575 m, 92% of steps above 70% servo load; benchmark 30% survive,
     +1.800 (+-0.710) m, 0.314 m/s - ~3x the best ARS distance (+2.502
-    (+-0.434) m without sensor noise). Survival is the weak point (falls in
-    most randomized episodes).
+    (+-0.434) m without sensor noise). Survival is the weak point.
+  - PPO seed variance is heavy at 1.08 Nm: seed 1 gives only 25% survive,
+    +1.180 (+-0.570) m, 0.264 m/s (deterministic eval fell after 0.654 m).
+    Seed 0's ppo_v2 was an outlier-good draw - do not trust a single seed
+    with these hyperparameters.
+  - **PPO at 2.0 Nm (`ppo_v2_t20`) is the best walker so far:** eval 3.137 m
+    survived; benchmark 60% survive, +2.233 (+-0.659) m, 0.329 m/s, and only
+    28% of steps above 70% servo load (vs 82-92% at 1.08 Nm). Carry it
+    forward; encoders are still required (2 Nm with no joint feedback found
+    no ARS survivor).
+  - Checkpoint/resume: PPO `--checkpoint-every`/`--resume` (model +
+    VecNormalize; obs_rms verified to survive resume) and ARS
+    `--ckpt-every`/`--resume` (A, mean/std, best policy, RNG state).
+    Defaults keep the old behavior.
   - PPO export bug, fixed: the MLP export dropped the VecNormalize
     observation statistics, so replayed policies behaved nothing like
     training (0.094 m before the fix). The export now embeds obs mean/std
@@ -99,9 +117,8 @@ Exit check: a single leg lifts, swings and holds under its own weight.
     survivor (ars16: 0.84 m, 0.10 m/s, 100%); pretending there are no encoders
     (commanded-only observations) finds none (ars17). Supports the ~$20-25
     AS5600 + INA226 feedback option in the BOM.
-  - Documented state of the art for this morphology is ~0.1 m/s; ppo_v2 now
-    reaches 0.314 m/s but survives only 30% of benchmark episodes, so robust
-    walking is still the open problem.
+  - Documented state of the art for this morphology is ~0.1 m/s; PPO now
+    reaches ~0.33 m/s, but survival is still the weak point (60% at best).
 
 Exit check: 10 consecutive steps on carpet without falling.
 
@@ -122,6 +139,12 @@ stance control and self-righting all need. Weight and power numbers are in
 - [ ] Tool layer: `walk`, `stop`, `set_pose`, `set_lift`, `set_face`, `get_status`
 - [ ] MCP server so other clients can drive the robot
 - [x] TARS persona + humor/honesty/discretion dials (`brain/personality.py`)
+  - Dials (0-100, defaults 75/100/50) render into the Gemini system prompt;
+    `set_personality` tool + CLI. Prompt rewritten to ban AI-assistant
+    boilerplate and keep the deadpan TARS voice. 11 unit tests pass.
+  - Voice: no `speech_config` is set, so the Live API default (Zephyr,
+    bright) is used. From the verified 30-voice catalog, Charon (lowest, most
+    even) is the recommended TARS-like voice - not yet applied.
 - [ ] Face display (text/braille, eye slots)
 - [ ] Voice DSP chain (see PLAN notes below)
 
@@ -140,7 +163,14 @@ quiet otherwise.
 ### Phase 5 - Polish
 - [ ] TPU feet, panel paint and braille decals
 - [ ] Arms/gripper (optional deluxe)
-- [ ] Battery runtime measurement and power tuning
+- [x] Battery runtime measurement and power tuning (sim)
+  - Battery-only mass override: ppo_v2 at 343 g = 0.261 m/s / 45% survive;
+    250 g = 0.241 / 45%; 185 g = 0.179 / 35% (out of distribution - trained
+    at 1.64 kg). Lighter is not faster with the current policy.
+  - Runtime (sim power telemetry, 21-35 W total): 5200 mAh ~1.6 h; 3300
+    ~1.0 h; 2200 ~0.7 h. Charge: 5200 ~1.4 h on the 50 W charger; smaller
+    packs ~1.1 h at 1C. The 5200 keeps the policy in its trained regime for
+    +$15.
 
 ## Cost and time
 

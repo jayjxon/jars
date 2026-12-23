@@ -115,7 +115,9 @@ python tars/brain/tars_tools.py personality
 ```
 
 Gemini can also change them itself through the `set_personality` tool when the
-crew asks. Tests: `python -m unittest discover -s tars/brain -p 'test_*.py'`.
+crew asks. The prompt bans AI-assistant boilerplate and keeps TARS's deadpan
+voice. 11 unit tests pass:
+`python -m unittest discover -s tars/brain -p 'test_*.py'`.
 
 ## Design in one paragraph
 
@@ -144,8 +146,8 @@ Read `docs/PLAN.md` for phases, `docs/BOM.md` for the shopping list, and
   training under noise converges to standing still. The surviving gait runs
   at >70% servo load 72% of the time (peaking at 100%), so it has no torque
   margin - which is why any disturbance ends it. Documented state of the art
-  for this morphology is ~0.1 m/s; ppo_v2 reaches 0.314 m/s but survives
-  only 30% of episodes.
+  for this morphology is ~0.1 m/s; PPO now reaches ~0.33 m/s, but survival is
+  still the weak point (60% at best).
 - **Torque helps, but the policy is tuned to its model.** Retested after
   trainer fixes, 2.0 Nm servos give the best ARS result (eval 1.46 m /
   0.18 m/s; benchmark 25%, +0.619 m, 0.131 m/s), overturning the earlier
@@ -154,20 +156,37 @@ Read `docs/PLAN.md` for phases, `docs/BOM.md` for the shopping list, and
   from the swing actuators. 1.25 kg mass adds no speed (saturation 82% ->
   61%), and without joint feedback no survivor exists at 2 Nm, so the
   encoders remain necessary.
-- **PPO is now the best walker, but falls easily.** Fixed setup (per-env
-  seeds, VecNormalize, 1M steps, 4 envs): ppo_v2 survives training eval at
-  2.575 m (92% of steps above 70% servo load) and benchmarks at 30% survive,
-  +1.800 (+-0.710) m, 0.314 m/s - ~3x the best ARS distance (+2.502
-  (+-0.434) m without sensor noise). PPO policies must be replayed and
-  benchmarked with observation normalization: a bug had dropped the
+- **PPO is the best walker, but seed- and survival-sensitive.** Fixed setup
+  (per-env seeds, VecNormalize, 1M steps, 4 envs): ppo_v2 (seed 0) survives
+  training eval at 2.575 m (92% of steps above 70% servo load) and benchmarks
+  at 30% survive, +1.800 (+-0.710) m, 0.314 m/s (+2.502 (+-0.434) m without
+  sensor noise); seed 1 gets only 25%, +1.180 (+-0.570) m, 0.264 m/s
+  (deterministic eval fell after 0.654 m), so seed 0 was an outlier-good draw.
+  **`ppo_v2_t20` (2.0 Nm) is the best walker so far:** eval 3.137 m survived;
+  benchmark 60% survive, +2.233 (+-0.659) m, 0.329 m/s, only 28% of steps
+  above 70% servo load (vs 82-92% at 1.08 Nm). Encoders are still required.
+  Checkpoint/resume now exists for PPO and ARS.
+- **PPO policies must be replayed with normalization.** A bug had dropped the
   VecNormalize stats from the MLP export (0.094 m replayed before the fix);
   the export now embeds obs mean/std and playback applies them, verified
   against stable-baselines3's predict to 1e-6.
 - **Scripted gait is a baseline only.** It survives the optimistic model at
   ~2 cm/s and falls quickly under realistic physics; it exists to compare
   against the learned policies.
-- **No self-righting.** The 2-hinge + 2-lift + 2-roll mechanism cannot get up
-  once it lies flat; tested in sim with push-up, reaction-swing, pumping,
-  reach-down and PD strategies. The movie TARS has four independently
-  articulating segments; ours doesn't. Practical answer: pick it up (what
-  every published replica does), or train an RL get-up policy.
+- **Lighter is not faster, and runtime is short.** With a battery-only mass
+  override, ppo_v2 does 0.261 m/s at 343 g (45% survive), 0.241 at 250 g
+  (45%), 0.179 at 185 g (35%) - the last is out of distribution (trained at
+  1.64 kg). At 21-35 W, runtime is ~1.6 h on 5200 mAh, ~1.0 h on 3300, ~0.7 h
+  on 2200; charging ~1.4 h on the 50 W charger (smaller packs ~1.1 h at 1C).
+  The 5200 keeps the policy in its trained regime for +$15.
+- **Self-righting: task exists, policy doesn't.** The sim now has a `getup`
+  task (random fallen poses in all four attitudes, potential-based upright +
+  height reward, success = up-axis > 0.9 for 5 steps, IMU + joint
+  observations only) plus `getup_benchmark.py` and `self_right.py`
+  (getup -> walk handover). It is implemented but NOT yet trained, so the
+  robot still cannot get up. The movie TARS has four independently
+  articulating segments; ours doesn't. Practical answer for now: pick it up,
+  or train the getup policy.
+- **Voice is untuned.** No `speech_config` is set, so the Live API default
+  (Zephyr, bright) speaks. Charon (lowest, most even) is the recommended
+  TARS-like voice from the verified 30-voice catalog, not yet applied.
