@@ -263,6 +263,13 @@ first run randomizes latency+noise+torque only.
 **Battery**: 5200 mAh ~1.6 h walking / ~1.4 h charge; 2200 mAh ~0.7 h. A lighter
 pack does NOT speed up the trained policy (185 g battery: 0.179 vs 0.261 m/s).
 
+**Evaluation battery** (100 episodes, nominal servo): `ppo_dr_t20` is the best
+walker - 63% survive, +2.502 ± 0.702 m, 0.368 m/s (vs 48% / 1.961 m baseline,
+Welch p=2e-6). Getup PPO: 2% success (no self-righting). Turn policy: +82.6 deg
+yaw then falls (0% survive in 10 episodes). The realism-on rows of that battery
+were measured on the buggy speed-torque model and are superseded by the fixed
+re-measurements above.
+
 **Features**: getup ARS failed (2% success, 1/50); PPO getup retrained. Turn
 task trains a differential gait (no yaw DoF exists). Fall stop: 6 real bugs
 fixed (no latch, no hysteresis, servos stayed powered, dead-IMU blind walk, no
