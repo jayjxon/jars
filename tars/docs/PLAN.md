@@ -559,3 +559,25 @@ randomized like training.
 - Local validation still green: `validate_eval.py` 20/20, `validate_physics.py`
   11/11, `check_policy_runtime.py` 14 policy cases + 8 hardware-obs layouts,
   fall-stop 26/26.
+
+
+## 2026-12-24 final iteration — getup transition diagnosis / hybrid gate
+
+- Fixed-reward getup `ppo_getup_fix_t20` 24M (height unmasked, 100 ep, 8 s,
+  full realism+noise): 99% reoriented, 93% over-feet, max up 0.988, max z mean
+  0.174 m; **0% true standing**. From the observed upright legs-splayed state
+  (both feet loaded at z~0.11 m), zero action raises the torso to z=0.195 m
+  with both loads ~8.3 N and latches true standing in 200 steps -> mechanics
+  are feasible; the learned policy just fails to settle its legs under the
+  torso.
+- Hybrid rule: when noisy `up_est > 0.985`, override actions to neutral for
+  50 ticks. This gives **21-26/50 true standing (~50%)** vs 0 raw; thresholds
+  0.93-0.985, latch durations 0-50, contact/rate/velocity gates, and small
+  pitch/roll feedback did not exceed ~50%. The 20M/16M policies under the same
+  hybrid give ~33-45%. Failures come from triggering too late, mid-air flips,
+  or asymmetric tips; RL settle-action penalties (no-gSDE fine-tunes from 24M)
+  still produce 0% raw / max z 0.15-0.16.
+- Deployment caveats for getup: policy obs still includes height error
+  (`hardware_obs=False`); `--hardware-obs` 24M dropped to 0% / over-feet 25%,
+  so a height sensor/estimator is required. Hybrid gate not yet implemented in
+  firmware or policy JSON; ~50% is below the 85% target.
