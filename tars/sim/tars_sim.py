@@ -838,6 +838,34 @@ WALK_V9 = {
     "fall_pen": 5000.0,    # survival dominates any transient cost saving
 }
 
+# Walk reward v10: forward-speed gate plus a large positive clean-gait bonus.
+# Rewards stay non-negative while upright (standing still = 0; falling = large
+# terminal penalty), so PPO cannot trade survival for negative-cost escape.
+# Once the robot reaches the modest target speed, all remaining gradient goes
+# into the physical-cost denominator that scales the clean-gait bonus.
+WALK_V10 = {
+    "speed_w": 1500.0,     # per step at capped target speed
+    "target_speed": 0.10,  # m/s realistic clean target
+    "clean_w": 60.0,       # per-step bonus at zero physical cost
+    "pitch_w": 10.0,       # per rad torso pitch
+    "roll_w": 5.0,         # per rad torso roll
+    "height_w": 8.0,       # per metre |z - standing_z|
+    "torque_w": 4.0,       # per sum((|tau|/limit)^2)
+    "overload_ratio": 0.65,
+    "overload_w": 12.0,    # per sum(max(|tau|/limit - ratio, 0)^2)
+    "slip_w": 20.0,        # per m/s mean foot-contact slip speed
+    "friction_allow": 0.65,
+    "friction_w": 12.0,    # per max(peak friction ratio - allow, 0)^2
+    "action_w": 0.05,      # per sum(a^2)
+    "smooth_w": 0.05,      # per sum|a - a_prev|
+    "support_w": 0.0,
+    "power_w": 0.02,       # per W actuator power
+    "straight_w": 1.0,     # default straight-line cost (plus --straight-weight)
+    "yaw_rate_w": 0.10,    # per (rad/s)^2 root yaw rate
+    "alive": 0.0,
+    "fall_pen": 2000.0,
+}
+
 
 class TarsEnv:
     """Minimal Gym-style env (no gym dependency) for training a walking policy.
@@ -1412,6 +1440,47 @@ class TarsEnv:
                 c["alive"]
                 + c["speed_w"] * progress
                 - cost
+            )
+            fall_pen = c["fall_pen"]
+        elif self.reward_preset == "v10":
+            c = WALK_V10
+            dx = pos[0] - x0
+            dt = 1.0 / CTRL_HZ
+            speed_frac = max(0.0, min(
+                1.0, dx / max(c["target_speed"] * dt, 1e-9)))
+            roll = self.sim.roll()
+            limits = np.maximum(
+                np.abs(self.sim.model.actuator_forcerange[:, 0]), 1e-6)
+            tau_ratio = np.clip(
+                np.abs(self.sim.data.actuator_force) / limits, 0.0, 1.0)
+            torque_sq = float(np.sum(tau_ratio ** 2))
+            overload = float(np.sum(
+                np.maximum(tau_ratio - c["overload_ratio"], 0.0) ** 2))
+            slip = self.sim.foot_slip()
+            _, fr_max = self.sim.foot_friction_ratio()
+            fr_over = max(0.0, float(fr_max) - c["friction_allow"]) ** 2
+            yaw_err = _norm(self.sim.yaw() - self._walk_yaw0)
+            yaw_rate = float(self.sim.data.qvel[5])
+            dy = pos[1] - self._walk_y0
+            straight = c["straight_w"] + self.straight_weight
+            cost = (
+                c["pitch_w"] * abs(pitch)
+                + c["roll_w"] * abs(roll)
+                + c["height_w"] * abs(pos[2] - self.sim.standing_z)
+                + c["torque_w"] * torque_sq
+                + c["overload_w"] * overload
+                + c["slip_w"] * slip
+                + c["friction_w"] * fr_over
+                + c["action_w"] * float(np.sum(a * a))
+                + c["smooth_w"] * action_delta
+                + c["power_w"] * self.sim.power()
+                + c["yaw_rate_w"] * yaw_rate ** 2
+                + straight * ((dy / 0.20) ** 2 + (yaw_err / 0.35) ** 2)
+            )
+            reward = (
+                c["alive"]
+                + c["speed_w"] * speed_frac
+                + c["clean_w"] * speed_frac / (1.0 + cost)
             )
             fall_pen = c["fall_pen"]
         else:

@@ -391,12 +391,12 @@ def main():
     ap.add_argument("--seconds", type=float, default=8.0)
     ap.add_argument("--task", choices=["walk", "turn", "getup"], default="walk",
                     help="getup trains self-righting from random fallen poses")
-    ap.add_argument("--reward", choices=["v1", "v2", "v4", "v5", "v6", "v7", "v8", "v9"],
+    ap.add_argument("--reward", choices=["v1", "v2", "v4", "v5", "v6", "v7", "v8", "v9", "v10"],
                     default="v1",
                     help="reward preset; v4 is turn's bounded yaw-rate "
-                         "tracking; v5-v9 are physical-realism walk rewards; "
-                         "v9 uses strong physical costs plus a dominant fall "
-                         "penalty so PPO cannot escape costs by falling")
+                         "tracking; v5-v10 are physical-realism walk rewards; "
+                         "v10 gates a large clean-gait bonus by forward "
+                         "progress so upright rewards stay non-negative")
     ap.add_argument("--straight-weight", type=float, default=0.0,
                     help="walk only: weight of the quadratic straight-line "
                          "penalty on lateral offset and heading error "
