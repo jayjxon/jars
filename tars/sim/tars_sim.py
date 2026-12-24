@@ -677,14 +677,14 @@ GETUP = {
     "up_w": 2.0,          # 1.2 up span -> 2.4, the dominant potential
     "height_w": 12.0,     # 0.11 m -> 1.3, about one stage
     "support_w": 0.5,     # potential for putting a foot on the ground
-    "bearing_w": 0.005,   # per step, <= 2 over 400 steps at full weight
-    "stand_w": 0.12,      # dense bonus near true standing height/attitude
-    "stand_height_scale": 0.12,  # gradient spans the full 10 cm lift range
-    "both_w": 0.01,       # per step both feet in contact (breaks one-foot prop)
+    "bearing_w": 0.01,    # per step, <= 4 over 400 steps at full weight
+    "stand_w": 0.50,      # dense bonus near true standing height/attitude
+    "stand_height_scale": 0.15,  # gradient spans the full 10 cm lift range
+    "both_w": 0.03,       # per step both feet in contact (breaks one-foot prop)
     "power_w": 1e-4,      # ~3 W mean -> 0.12 over an episode
     "action_w": 2e-4,     # random policy ~7 units/step -> <= 0.6
     "alive": 1e-3,        # 0.4/episode, a sixth of the up potential
-    "stage_bonus": (0.5, 1.0, 8.0),   # 9.5 for the full stand
+    "stage_bonus": (0.5, 1.0, 30.0),  # 31.5 for the full stand
     # True standing test. The old success test was only "up > 0.9 with one
     # foot touching", which latched a robot propped upright on its torso
     # bottom at z~0.10 m (half standing height). These thresholds require the
