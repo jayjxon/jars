@@ -326,3 +326,34 @@ randomized like training.
   generator): hip/leg/foot/torso, parameterized from `tars.xml`; big open
   items are servo orientation, hip roll/lift linkages, real battery fit,
   mass/balance closure. STLs are gitignored (`tars/cad/stl/`).
+
+## 2026-12-23 - full-realism retrains: current results and getup mechanism
+
+- **Walk `ppo_walk_robust_t20`** (gSDE 128x2, 2 Nm, full realism + friction
+  0.4-1.0 + softness 0.02-0.05 + sensor noise):
+  - 2.5M: 38% survive / +1.135 m (100 ep, full DR+noise); 36% / +1.320 m
+    nominal (50 ep).
+  - 5M: 39% survive / +1.146 m (100 ep, full DR+noise); 48% / +1.427 m
+    nominal (50 ep). Still far from 85%; training continued to 10M.
+- **Getup `ppo_getup_wide_t20`** (2 Nm, wide ±166 deg swing, full realism,
+  trained with sensor noise from 2M on):
+  - 4M: 56% standing (50 ep, noise, 8 s).
+  - 6M: 80% on 50 ep but **67% on 100 ep**; 8M: 72% on 100 ep (92% over
+    feet, 100% reoriented). 50-ep numbers overstate: use >=100 eps.
+  - Benchmark default duration is 5 s while training episodes are 8 s;
+    pass `--duration 8` or 20% of recoveries are cut off (6M: 60% at 5 s vs
+    80% at 8 s).
+  - At stock 1.08 Nm torque, 20-ep standing falls to 35%, uneven across
+    quadrants (P+R- 0/8) - 2 Nm swing+roll is needed.
+  - **Mechanism**: not a squat. It drives opposite large swing angles (one
+    leg ~+60..+110 deg, the other ~-35..-150 deg) with hip roll pinned at
+    the outward stops (~±25 deg), uses the legs as floor-lever outriggers
+    and the torso as pivot to roll upright from any attitude, then plants
+    the feet and swings the legs back under. Lift joints barely move (a few
+    mm of ±25 mm). Needs the wide swing range and a torso narrower than the
+    legs (sim torso 60 mm wide, hips ±70 mm) or the swing path is blocked.
+- **Turn `ppo_turn_real_t20`** (2M + 2M continuation, full realism + noise):
+  2M 41.5 ± 11.8 deg / 98% survive; 4M 40.7 ± 12.9 deg / 92% survive, 100%
+  direction consistency, 0% within ±15 deg of 90 deg. Plateau at ~41 deg:
+  more steps at v4/2 Nm/stock range won't reach 90 deg.
+- Continuing: walk -> 10M (bastion), getup -> 12M (jj-desktop).
