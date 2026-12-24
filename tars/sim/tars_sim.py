@@ -557,7 +557,8 @@ class TarsEnv:
                  softness_range: tuple[float, float] | None = None,
                  jitter_scale: float = 1.0,
                  turn_target_deg: float = 90.0, turn_rate: float = 0.8,
-                 turn_tol_deg: float = 15.0, wide: bool | None = None):
+                 turn_tol_deg: float = 15.0, wide: bool | None = None,
+                 straight_weight: float = 0.0):
         # wide=None keeps every existing task on the stock joint; getup opts
         # into the +/-166 deg v2 joint so a foot can reach the floor from an
         # inverted pose (the joint range is a limit, not the action scale).
@@ -602,6 +603,11 @@ class TarsEnv:
         self.sensor_noise = sensor_noise
         self.randomize = randomize
         self.reward_preset = reward_preset
+        # Walk only: weight of the straight-line penalty on lateral offset and
+        # heading error (0 = pure forward-distance reward, the original task).
+        self.straight_weight = float(straight_weight)
+        self._walk_y0 = 0.0
+        self._walk_yaw0 = 0.0
         self.turn_target_deg = float(turn_target_deg)
         self.turn_rate = float(turn_rate)      # target |yaw rate|, rad/s
         self.turn_tol_deg = float(turn_tol_deg)
@@ -723,12 +729,15 @@ class TarsEnv:
         self.noise_rng = np.random.default_rng(int(r.integers(0, 2**31)))
         self.gyro_bias = self.noise_rng.normal(0, 0.005)
         if self.task == "turn":
-            p = self.sim.pose()[0]
             self._turn_yaw0 = self.sim.yaw()
             self._turn_target = _norm(
                 self._turn_yaw0 + math.radians(self.turn_target_deg))
             self._turn_prev_err = _norm(self._turn_target - self._turn_yaw0)
             self._turn_xy0 = np.array([p[0], p[1]])
+        elif self.task == "walk":
+            p = self.sim.pose()[0]
+            self._walk_y0 = float(p[1])
+            self._walk_yaw0 = self.sim.yaw()
         return self.obs()
 
     def set_fallen_max_up(self, value: float) -> None:
@@ -867,6 +876,15 @@ class TarsEnv:
                 - 0.001 * self.sim.power()
                 + alive + support - smooth_w * jerk
             )
+            if self.straight_weight:
+                # Keep the shuffle's natural side-to-side sway (quadratic is
+                # flat near zero) but charge for net lateral drift and heading
+                # error: 20 cm off the line or 20 deg of yaw costs 1/step at
+                # straight_weight=1, comparable to the forward-progress gain.
+                dy = pos[1] - self._walk_y0
+                yaw_err = _norm(self.sim.yaw() - self._walk_yaw0)
+                reward -= self.straight_weight * (
+                    (dy / 0.20) ** 2 + (yaw_err / 0.35) ** 2)
         fell = self.sim.fallen(pose)
         if fell:
             reward -= fall_pen     # falling is not a locomotion strategy

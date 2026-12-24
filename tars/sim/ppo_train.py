@@ -31,7 +31,7 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
              jitter_scale=1.0, speed_torque=False, deadband_deg=0.0,
              backlash_deg=0.0, armature=None, roll_torque_nm=None,
              mass_kg=None, battery_kg=None, fallen_max_up=0.3,
-             reward_preset="v1"):
+             reward_preset="v1", straight_weight=0.0):
     import gymnasium as gym
     from gymnasium import spaces
 
@@ -53,7 +53,8 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
                                roll_torque_nm=roll_torque_nm,
                                mass_kg=mass_kg, battery_kg=battery_kg,
                                fallen_max_up=fallen_max_up,
-                               reward_preset=reward_preset)
+                               reward_preset=reward_preset,
+                               straight_weight=straight_weight)
             self.observation_space = spaces.Box(
                 -np.inf, np.inf, (self.env.obs_dim,), np.float32)
             self.action_space = spaces.Box(
@@ -110,6 +111,7 @@ def evaluate(model, vec_norm=None, torque_nm=None, seconds=8.0,
         env.rng = np.random.default_rng(seed)
     obs = env.reset(randomize=randomize)
     x0 = env.sim.pose()[0][0]
+    y0 = env.sim.pose()[0][1]
     yaw0 = env.sim.yaw()
     loads, pitches, jerks = [], [], []
     info: dict = {}
@@ -149,6 +151,11 @@ def evaluate(model, vec_norm=None, torque_nm=None, seconds=8.0,
                           math.cos(env.sim.yaw() - yaw0))
         out["yaw_deg"] = round(math.degrees(dyaw), 1)
         out["success"] = bool(info.get("success"))
+    if task == "walk":
+        dyaw = math.atan2(math.sin(env.sim.yaw() - yaw0),
+                          math.cos(env.sim.yaw() - yaw0))
+        out["lateral_m"] = round(float(pos[1] - y0), 3)
+        out["yaw_end_deg"] = round(math.degrees(dyaw), 1)
     return out
 
 
@@ -212,6 +219,10 @@ def main():
                     help="reward preset; v4 is the turn task's bounded "
                          "yaw-rate tracking with balance pressure and a "
                          "90 deg success stop")
+    ap.add_argument("--straight-weight", type=float, default=0.0,
+                    help="walk only: weight of the quadratic straight-line "
+                         "penalty on lateral offset and heading error "
+                         "(0 = off; 1 = 20 cm or 20 deg costs 1/step)")
     ap.add_argument("--getup-curriculum", type=float, nargs=3, default=None,
                     metavar=("START", "END", "ANNEAL_FRAC"),
                     help="getup only: anneal fallen_max_up from START (easy, "
@@ -346,6 +357,7 @@ def main():
     env_opts = dict(torque_nm=args.torque,
                     sensor_noise=args.sensor_noise,
                     reward_preset=args.reward,
+                    straight_weight=args.straight_weight,
                     latency_range=args.latency_range,
                     noise_scale=args.noise_scale,
                     torque_range=args.torque_range,

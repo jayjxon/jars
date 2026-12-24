@@ -85,10 +85,15 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
     act = make_act_fn(data, env)
 
     dists, speeds, survived, loads = [], [], [], []
+    laterals, yaws, straights = [], [], []
     for ep in range(episodes):
         env.rng = np.random.default_rng(seed0 + ep)
         obs = env.reset(randomize=True)
         x0 = env.sim.pose()[0][0]
+        y0 = env.sim.pose()[0][1]
+        yaw0 = env.sim.yaw()
+        prev_xy = np.array([x0, y0])
+        path_len = 0.0
         over70 = 0
         steps = 0
         done = False
@@ -96,8 +101,15 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
             obs, _, done, _ = env.step(act(obs))
             steps += 1
             over70 += env.sim.servo_load_pct() > 0.7 if hasattr(env.sim, "servo_load_pct") else 0
+            cur_xy = env.sim.pose()[0][:2]
+            path_len += float(np.hypot(*(cur_xy - prev_xy)))
+            prev_xy = cur_xy
         pos = env.sim.pose()[0]
         dists.append(pos[0] - x0)
+        laterals.append(pos[1] - y0)
+        yaws.append(math.atan2(math.sin(env.sim.yaw() - yaw0),
+                               math.cos(env.sim.yaw() - yaw0)))
+        straights.append(math.hypot(pos[0] - x0, pos[1] - y0) / max(path_len, 1e-9))
         speeds.append((pos[0] - x0) / (steps / CTRL_HZ))
         # done is also True at the time limit - survival means not fallen
         survived.append(not env.sim.fallen())
@@ -108,7 +120,12 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
             "survival_pct": 100.0 * np.mean(survived),
             "dist_mean": float(d.mean()), "dist_std": float(d.std()),
             "dist_min": float(d.min()), "dist_max": float(d.max()),
-            "speed_mean": float(np.mean(speeds))}
+            "speed_mean": float(np.mean(speeds)),
+            "lateral_mean": float(np.mean(laterals)),
+            "lateral_abs_mean": float(np.mean(np.abs(laterals))),
+            "yaw_end_deg_mean": float(np.degrees(np.mean(yaws))),
+            "yaw_end_abs_mean_deg": float(np.degrees(np.mean(np.abs(yaws)))),
+            "straightness_mean": float(np.mean(straights))}
 
 
 def main():
@@ -159,7 +176,10 @@ def main():
         print(f"{row['policy']:34s} survive {row['survival_pct']:5.1f}%  "
               f"dist {row['dist_mean']:+.3f} ± {row['dist_std']:.3f} m  "
               f"[min {row['dist_min']:+.3f}, max {row['dist_max']:+.3f}]  "
-              f"speed {row['speed_mean']:+.3f} m/s", flush=True)
+              f"speed {row['speed_mean']:+.3f} m/s  "
+              f"|lat| {row['lateral_abs_mean']:.3f} m  "
+              f"|yaw| {row['yaw_end_abs_mean_deg']:.1f}°  "
+              f"straight {row['straightness_mean']:.3f}", flush=True)
     if args.json:
         print(json.dumps(rows, indent=2))
 
