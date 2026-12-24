@@ -501,3 +501,61 @@ randomized like training.
 - Walk v5 14M benchmark (100 ep full realism+DR+noise): 33% survive,
   +1.066 ± 0.771 m, speed 0.243 m/s, |pitch| 16.0°, over70 60%, slip 0.160
   m/s, |yaw| 29.4°, lateral 0.26 m, straightness 0.723.
+
+
+## 2026-12-24 — hardware-obs joint velocities, reward curriculum, upright walk
+
+- **Why hardware-obs walking failed:** zeroing joint velocities destroyed
+  every walker. On the v5 14M policy with full realism 50 ep: full 16/50
+  (1.09 m); height-only masked 14/50 (1.05 m); height+root-velocity masked
+  14/50 (0.67 m); masking joint velocities too -> 0/50 (0.32 m). AS5600
+  encoders are already in the BOM, so firmware now differentiates encoder
+  angles per 50 Hz tick and `hardware_obs` only masks height, root linear
+  velocity and foot contacts. `check_policy_runtime.py` and the 8-case
+  simulator hardware-obs layout check pass.
+- **Warm-start support:** `--init-from` loads matching PPO weights and
+  VecNormalize obs stats into a fresh run, expanding columns by +2 for added
+  heading channels (clock columns moved to the end, heading stats mean 0/std 1;
+  distribution log_std skipped when switching gSDE -> diagonal Gaussian).
+  Policy kwargs now always init `log_std_init=-2`.
+- **Reward iterations:** v5/v6/v7/v8/v9/v10 all either kept a 20-24° lean,
+  collapsed to standing, or lunged/fallen at ~1 s; warm starts from v5
+  anchored the leaning gait. v11 = gated forward reward (0.10 m/s target) plus
+  a positive-floor clean-gait bonus with rescaled costs made upright fresh
+  learning work. v12 (stronger slip/torque costs) reduced 100-ep survival to
+  81% and did not reduce slip, so v11 remains best.
+- **NEW BEST WALK `ppo_walk_v11_fresh_t20`** (fresh 2M, no gSDE, reward v11,
+  `--hardware-obs --heading-obs`, full realism + friction 0.4-1.0 + softness
+  0.02-0.05 + noise; 100 ep): **93% survival**, +1.788 ± 0.420 m, speed
+  0.225 m/s, |pitch| 4.2°, |roll| 4.6°, |yaw| 12.1°, |lat| 0.218 m,
+  straightness 0.763, over70 44%, slip 0.117 m/s, torque² 0.85, friction
+  ratio mean 0.33/max 1.0, `realism=full` (hardware+heading obs), DR=yes.
+  Still too much foot slip/load; next reduce slip and servo margin while
+  preserving upright gait.
+- **Getup 20M true-standing retrain failed** (0/100 true standing, max z
+  0.169 m) for the window reason above; fixed reward and hardware-obs retrain
+  from 20M->24M launched.
+
+
+## 2026-12-24 later — best upright walk and getup height-observation failure
+
+- **Selected walk policy:** `ppo_walk_v11_fresh_t20.mlp.json` (2M, fresh from
+  scratch, no gSDE, reward v11, hardware+heading obs, full realism + surface
+  DR + noise): 100 ep **93% survive**, +1.788 ± 0.420 m, 0.225 m/s, |pitch|
+  4.2°, |roll| 4.6°, |yaw| 12.1°, straightness 0.763, |lat| 0.218 m,
+  over70 44%, slip 0.117 m/s, torque² 0.85, `realism=full`, `dr=yes`.
+  v12 stronger slip/torque fine-tune: 100 ep 81% survive, slip 0.113, over70
+  57% — rejected.
+- **Getup hardware-obs retrain 20M->24M with fixed reward:** 100 ep still
+  **0% true standing**, and regressed badly (over feet 25% vs 91%, max up
+  0.74 vs 0.97, max z 0.153 vs 0.169, final z 0.087). Zeroing the height-error
+  observation removes the main signal for transitioning from propped to
+  standing. A comparison retrain from the 20M checkpoint with the fixed reward
+  and height unmasked (`ppo_getup_fix_t20`, target 24M) was launched, but
+  `jj-desktop` went offline mid-run. Next: resume/check it when the host
+  returns; for real deployment implement a height estimate (downward ToF or
+  kinematic estimate from leg geometry/IMU) or explicitly record the
+  privileged-observation gap.
+- Local validation still green: `validate_eval.py` 20/20, `validate_physics.py`
+  11/11, `check_policy_runtime.py` 14 policy cases + 8 hardware-obs layouts,
+  fall-stop 26/26.
