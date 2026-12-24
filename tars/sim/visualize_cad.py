@@ -217,9 +217,16 @@ def render(policy_path: Path, out_path: Path, seed: int, seconds: float,
     info = {}
     ff.stdin.write(sync_and_render().tobytes())
     frames += 1
-    while not done and env.n_steps < env.max_steps:
+    while ((not done or task == "getup")
+           and env.n_steps < env.max_steps):
         obs, _, done, info = env.step(act(obs))
-        if env.n_steps % stride == 0 or done:
+        if task == "getup":
+            # Render the whole episode even after the 0.5 s standing hold is
+            # achieved, so the replay shows whether the robot stays up.
+            step_done = False
+        else:
+            step_done = done
+        if env.n_steps % stride == 0 or step_done:
             ff.stdin.write(sync_and_render().tobytes())
             frames += 1
     ff.stdin.close()
@@ -230,10 +237,18 @@ def render(policy_path: Path, out_path: Path, seed: int, seconds: float,
     pos, _ = env.sim.pose()
     survived = not env.sim.fallen()
     up = float(info.get("up", env.sim.up()))
+    cl, cr = env.sim.contacts()
+    z = float(pos[2])
     if task == "getup":
-        status = f"final_up={up:+.2f}"
+        status = (f"success={bool(info.get('success', False))}  "
+                  f"final_standing={bool(info.get('standing_ok', False))}  "
+                  f"final_up={up:+.2f}  z={z:.3f} m "
+                  f"(stand {env.sim.standing_z:.3f})  "
+                  f"feet={int(cl)}{int(cr)}  "
+                  f"loads={env.sim.foot_loads()[0]:.1f}/"
+                  f"{env.sim.foot_loads()[1]:.1f} N")
     else:
-        status = f"survived={survived}  up={up:+.2f}"
+        status = f"survived={survived}  up={up:+.2f}  z={z:.3f} m"
     print(f"wrote {out_path}  {frames} frames @ {out_fps:g} fps  "
           f"task={task} seed={seed}  x={pos[0] - x0:+.2f} m  "
           f"{status}  steps={env.n_steps}  size={width}x{height}")

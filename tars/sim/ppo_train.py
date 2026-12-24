@@ -114,6 +114,8 @@ def evaluate(model, vec_norm=None, torque_nm=None, seconds=8.0,
     y0 = env.sim.pose()[0][1]
     yaw0 = env.sim.yaw()
     loads, pitches, jerks = [], [], []
+    slips, rolls, zerrs, torque_sq = [], [], [], []
+    limits = np.maximum(np.abs(env.sim.model.actuator_forcerange[:, 0]), 1e-6)
     info: dict = {}
     prev = np.zeros(env.act_dim)
     for _ in range(int(seconds * CTRL_HZ)):
@@ -128,12 +130,23 @@ def evaluate(model, vec_norm=None, torque_nm=None, seconds=8.0,
         jerks.append(float(np.abs(action - prev).sum()))
         prev = action
         obs, _, done, info = env.step(action)
+        pos_step, pitch_step = env.sim.pose()
         loads.append(env.sim.servo_load())
-        pitches.append(env.sim.pose()[1])
+        pitches.append(pitch_step)
+        slips.append(env.sim.foot_slip())
+        rolls.append(env.sim.roll())
+        zerrs.append(pos_step[2] - env.sim.standing_z)
+        tr = np.abs(env.sim.data.actuator_force) / limits
+        torque_sq.append(float(np.sum(np.minimum(tr, 1.0) ** 2)))
         if done:
             break
     pos, _ = env.sim.pose()
-    loads, pitches = np.asarray(loads), np.asarray(pitches)
+    loads = np.asarray(loads)
+    pitches = np.asarray(pitches)
+    slips = np.asarray(slips)
+    rolls = np.asarray(rolls)
+    zerrs = np.asarray(zerrs)
+    torque_sq = np.asarray(torque_sq)
     out = {
         "distance_m": round(float(pos[0] - x0), 3),
         "survived": bool(not env.sim.fallen()),
@@ -141,10 +154,19 @@ def evaluate(model, vec_norm=None, torque_nm=None, seconds=8.0,
         "pct_over_70_load": round(float((loads > 0.7).mean() * 100), 1),
         "action_jerk": round(float(np.mean(jerks)), 3),
         "pitch_std_deg": round(float(np.degrees(pitches.std())), 1),
+        "pitch_abs_mean_deg": round(float(np.degrees(np.abs(pitches).mean())), 1),
+        "roll_abs_mean_deg": round(float(np.degrees(np.abs(rolls).mean())), 1),
+        "height_err_mean_mm": round(float(1000 * np.abs(zerrs).mean()), 1),
+        "slip_mean_m_s": round(float(slips.mean()), 3),
+        "slip_over_05_frac": round(float((slips > 0.05).mean()), 3),
+        "torque_sq_mean": round(float(torque_sq.mean()), 3),
     }
     if task == "getup":
         out["success"] = bool(info.get("success"))
         out["final_up"] = round(float(info.get("up", 0.0)), 3)
+        out["final_z_m"] = round(float(pos[2]), 3)
+        out["final_standing_ok"] = bool(info.get("standing_ok", False))
+        out["max_z_m"] = round(float(info.get("max_z", pos[2])), 3)
         out["time_to_upright_s"] = info.get("time_to_upright")
     if task == "turn":
         dyaw = math.atan2(math.sin(env.sim.yaw() - yaw0),
@@ -215,10 +237,11 @@ def main():
     ap.add_argument("--seconds", type=float, default=8.0)
     ap.add_argument("--task", choices=["walk", "turn", "getup"], default="walk",
                     help="getup trains self-righting from random fallen poses")
-    ap.add_argument("--reward", choices=["v1", "v2", "v4"], default="v1",
-                    help="reward preset; v4 is the turn task's bounded "
-                         "yaw-rate tracking with balance pressure and a "
-                         "90 deg success stop")
+    ap.add_argument("--reward", choices=["v1", "v2", "v4", "v5"],
+                    default="v1",
+                    help="reward preset; v4 is turn's bounded yaw-rate "
+                         "tracking; v5 is the physical-realism walk reward "
+                         "(torque demand, contact slip, posture and height)")
     ap.add_argument("--straight-weight", type=float, default=0.0,
                     help="walk only: weight of the quadratic straight-line "
                          "penalty on lateral offset and heading error "

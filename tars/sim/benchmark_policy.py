@@ -86,6 +86,8 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
 
     dists, speeds, survived, loads = [], [], [], []
     laterals, yaws, straights = [], [], []
+    slips, pitch_abs, roll_abs, zerr, torque_sq = [], [], [], [], []
+    limits = np.maximum(np.abs(env.sim.model.actuator_forcerange[:, 0]), 1e-6)
     for ep in range(episodes):
         env.rng = np.random.default_rng(seed0 + ep)
         obs = env.reset(randomize=True)
@@ -94,16 +96,24 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
         yaw0 = env.sim.yaw()
         prev_xy = np.array([x0, y0])
         path_len = 0.0
-        over70 = 0
+        over70 = 0.0
+        ep_slips, ep_pitch, ep_roll, ep_zerr, ep_tsq = [], [], [], [], []
         steps = 0
         done = False
         while not done and steps < env.max_steps:
             obs, _, done, _ = env.step(act(obs))
             steps += 1
-            over70 += env.sim.servo_load_pct() > 0.7 if hasattr(env.sim, "servo_load_pct") else 0
-            cur_xy = env.sim.pose()[0][:2]
+            pos_step, pitch_step = env.sim.pose()
+            over70 += float(env.sim.servo_load() > 0.7)
+            cur_xy = pos_step[:2]
             path_len += float(np.hypot(*(cur_xy - prev_xy)))
             prev_xy = cur_xy
+            ep_slips.append(env.sim.foot_slip())
+            ep_pitch.append(abs(pitch_step))
+            ep_roll.append(abs(env.sim.roll()))
+            ep_zerr.append(abs(pos_step[2] - env.sim.standing_z))
+            tr = np.abs(env.sim.data.actuator_force) / limits
+            ep_tsq.append(float(np.sum(np.minimum(tr, 1.0) ** 2)))
         pos = env.sim.pose()[0]
         dists.append(pos[0] - x0)
         laterals.append(pos[1] - y0)
@@ -114,6 +124,11 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
         # done is also True at the time limit - survival means not fallen
         survived.append(not env.sim.fallen())
         loads.append(over70 / max(steps, 1))
+        slips.append(float(np.mean(ep_slips)) if ep_slips else 0.0)
+        pitch_abs.append(float(np.mean(ep_pitch)) if ep_pitch else 0.0)
+        roll_abs.append(float(np.mean(ep_roll)) if ep_roll else 0.0)
+        zerr.append(float(np.mean(ep_zerr)) if ep_zerr else 0.0)
+        torque_sq.append(float(np.mean(ep_tsq)) if ep_tsq else 0.0)
 
     d = np.array(dists)
     return {"policy": Path(path).name, "episodes": episodes,
@@ -125,7 +140,13 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
             "lateral_abs_mean": float(np.mean(np.abs(laterals))),
             "yaw_end_deg_mean": float(np.degrees(np.mean(yaws))),
             "yaw_end_abs_mean_deg": float(np.degrees(np.mean(np.abs(yaws)))),
-            "straightness_mean": float(np.mean(straights))}
+            "straightness_mean": float(np.mean(straights)),
+            "servo_over70_pct": 100.0 * float(np.mean(loads)),
+            "slip_mean_m_s": float(np.mean(slips)),
+            "pitch_abs_mean_deg": float(np.degrees(np.mean(pitch_abs))),
+            "roll_abs_mean_deg": float(np.degrees(np.mean(roll_abs))),
+            "height_err_mean_mm": 1000.0 * float(np.mean(zerr)),
+            "torque_sq_mean": float(np.mean(torque_sq))}
 
 
 def main():
@@ -179,7 +200,11 @@ def main():
               f"speed {row['speed_mean']:+.3f} m/s  "
               f"|lat| {row['lateral_abs_mean']:.3f} m  "
               f"|yaw| {row['yaw_end_abs_mean_deg']:.1f}°  "
-              f"straight {row['straightness_mean']:.3f}", flush=True)
+              f"straight {row['straightness_mean']:.3f}  "
+              f"over70 {row['servo_over70_pct']:.0f}%  "
+              f"slip {row['slip_mean_m_s']:.3f} m/s  "
+              f"|pitch| {row['pitch_abs_mean_deg']:.1f}°  "
+              f"torque2 {row['torque_sq_mean']:.2f}", flush=True)
     if args.json:
         print(json.dumps(rows, indent=2))
 

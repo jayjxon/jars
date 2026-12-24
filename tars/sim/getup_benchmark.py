@@ -7,13 +7,17 @@ report is staged rather than one binary:
 
     0.5  reoriented  - lying stably on the belly/back or rolled onto the feet
     0.7  over_feet   - feet under the COM, a foot carries weight
-    0.9  standing    - what the old benchmark called success
+    0.9  standing    - actually standing: torso near standing height
+                       (within 3 cm), up > 0.95, both feet loaded, low root
+                       speed, held for 0.5 s. (The old test was only up > 0.9
+                       with a foot contact and accepted a robot propped on
+                       its torso bottom at z ~0.10 m, half standing height.)
 
-A stage counts only after the up-axis has stayed above its threshold for
-``upright_steps`` steps in a stable state (not a reset bounce). For every
-stage the benchmark reports the success rate and the time to reach it, both
-overall and per initial quadrant, so a policy that only handles one attitude
-is visible.
+A stage counts only after the condition has held for the required number of
+steps in a stable state (not a reset bounce). Episodes are stepped for the
+full duration even after success so a policy that falls immediately after
+standing is not reported as a success. For every stage the benchmark reports
+the success rate and time to reach it, overall and per initial quadrant.
 
     nix develop .#sim
     python tars/sim/getup_benchmark.py tars/sim/policies/getup_ars.json --episodes 50
@@ -61,7 +65,8 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
               mass_kg=None, torque_nm=None, roll_torque_nm=None,
               noise: bool = False, speed_torque: bool = False,
               deadband_deg: float = 0.0, backlash_deg: float = 0.0,
-              armature=None, latency_range=None) -> dict:
+              armature=None, latency_range=None, friction_range=None,
+              softness_range=None) -> dict:
     data = json.loads(Path(path).read_text())
     env = TarsEnv(max_steps=int(duration * CTRL_HZ), task="getup",
                   sensor_noise=noise,
@@ -70,7 +75,9 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
                   roll_torque_nm=roll_torque_nm,
                   speed_torque=speed_torque, deadband_deg=deadband_deg,
                   backlash_deg=backlash_deg, armature=armature,
-                  latency_range=latency_range)
+                  latency_range=latency_range,
+                  friction_range=friction_range,
+                  softness_range=softness_range)
     act = make_act_fn(data, env)
 
     n_stages = len(GETUP_STAGES)
@@ -78,6 +85,7 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
     stage_times: list[list[float]] = [[] for _ in range(n_stages)]
     stage_dist = [0] * (n_stages + 1)
     final_up, max_up, init_ups = [], [], []
+    final_z, max_z, final_standing, final_height_err = [], [], [], []
     by_quadrant: dict = {}
     for ep in range(episodes):
         env.rng = np.random.default_rng(seed0 + ep)
@@ -85,17 +93,22 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
         init_ups.append(env.init_up)
         info: dict = {}
         steps = 0
+        # Keep stepping for the full duration even after success: a policy
+        # that stands for 0.5 s and immediately topples must not look good.
         while steps < env.max_steps:
-            obs, _, done, info = env.step(act(obs))
+            obs, _, _done, info = env.step(act(obs))
             steps += 1
-            if done:
-                break
         stages = list(info.get("stages", [False] * n_stages))
         times = list(info.get("stage_times", [None] * n_stages))
         stage = int(info.get("stage", 0))
         stage_dist[stage] += 1
         final_up.append(float(info.get("up", 0.0)))
         max_up.append(float(info.get("max_up", 0.0)))
+        final_z.append(float(info.get("z", 0.0)))
+        max_z.append(float(info.get("max_z", 0.0)))
+        final_standing.append(bool(info.get("standing_ok", False)))
+        final_height_err.append(abs(float(info.get("z", 0.0))
+                                    - env.sim.standing_z))
         q = _quadrant(env.init_roll, env.init_pitch)
         qd = by_quadrant.setdefault(q, {
             "hits": [0] * n_stages, "times": [[] for _ in range(n_stages)],
@@ -122,6 +135,11 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
         "time_to_upright_median_s": float(np.median(times_arr)) if times_arr.size else None,
         "final_up_mean": float(np.mean(final_up)),
         "max_up_mean": float(np.mean(max_up)),
+        "final_z_mean": float(np.mean(final_z)),
+        "max_z_mean": float(np.mean(max_z)),
+        "standing_height_m": float(env.sim.standing_z),
+        "final_standing_pct": 100.0 * float(np.mean(final_standing)),
+        "final_height_err_mm_mean": 1000.0 * float(np.mean(final_height_err)),
         "init_up_mean": float(np.mean(init_ups)),
         "init_up_min": float(np.min(init_ups)),
         "stages": _stage_stats(stage_hits, stage_times, episodes),
@@ -155,6 +173,8 @@ def main():
     ap.add_argument("--backlash", type=float, default=0.0)
     ap.add_argument("--armature", type=float, default=None)
     ap.add_argument("--latency-range", type=int, nargs=2, default=None)
+    ap.add_argument("--friction-range", type=float, nargs=2, default=None)
+    ap.add_argument("--softness-range", type=float, nargs=2, default=None)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
@@ -166,11 +186,16 @@ def main():
                         speed_torque=args.speed_torque,
                         deadband_deg=args.deadband, backlash_deg=args.backlash,
                         armature=args.armature,
-                        latency_range=tuple(args.latency_range) if args.latency_range else None)
+                        latency_range=tuple(args.latency_range) if args.latency_range else None,
+                        friction_range=tuple(args.friction_range) if args.friction_range else None,
+                        softness_range=tuple(args.softness_range) if args.softness_range else None)
         rows.append(row)
         t = row["time_to_upright_mean_s"]
         print(f"{row['policy']:34s} standing {row['success_pct']:5.1f}%  "
               f"time {('%.2f s' % t) if t is not None else '   -  '}  "
+              f"final ok {row['final_standing_pct']:5.1f}%  "
+              f"final z {row['final_z_mean']:.3f} m (stand "
+              f"{row['standing_height_m']:.3f})  max z {row['max_z_mean']:.3f}  "
               f"max up {row['max_up_mean']:+.2f}  "
               f"(init up {row['init_up_mean']:+.2f} "
               f"[{row['init_up_min']:+.2f}, ...])", flush=True)

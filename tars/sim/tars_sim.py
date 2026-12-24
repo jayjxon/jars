@@ -309,6 +309,11 @@ class TarsSim:
         R = self.data.xmat[self.torso_id].reshape(3, 3)
         return math.atan2(R[1, 0], R[0, 0])
 
+    def roll(self) -> float:
+        """Yaw-invariant torso roll (rad)."""
+        R = self.data.xmat[self.torso_id].reshape(3, 3)
+        return math.atan2(R[2, 1], R[2, 2])
+
     def joint(self, name: str) -> float:
         return float(self.data.qpos[self._qpos[name]])
 
@@ -319,6 +324,7 @@ class TarsSim:
         pos, pitch = pose or self.pose()
         R = self.data.xmat[self.torso_id].reshape(3, 3)
         roll = math.atan2(R[2, 1], R[2, 2])      # yaw-invariant roll
+        # (same as self.roll())
         joints = [self.joint(n) for n in JOINT_NAMES]
         vels = [self.joint_vel(n) for n in JOINT_NAMES]
         vel = self.data.qvel[:3]                 # root linear velocity
@@ -364,16 +370,47 @@ class TarsSim:
         Standing on both feet gives ~the robot's weight; a foot merely
         brushing the floor gives a few N, so callers can normalise by weight.
         """
-        total = 0.0
+        left, right = self.foot_loads()
+        return left + right
+
+    def foot_loads(self) -> tuple[float, float]:
+        """Vertical contact force on (left, right) foot in newtons."""
+        loads = [0.0, 0.0]
         res = np.zeros(6)
         for i in range(self.data.ncon):
             c = self.data.contact[i]
-            if c.geom1 in self.foot_geoms or c.geom2 in self.foot_geoms:
-                mujoco.mj_contactForce(self.model, self.data, i, res)
-                # contact frame: first axis is the normal (column 0)
-                frame = np.asarray(c.frame).reshape(3, 3)
-                total += abs(res[0] * frame[2, 0])
-        return total
+            for j, gid in enumerate(self.foot_geoms):
+                if c.geom1 == gid or c.geom2 == gid:
+                    mujoco.mj_contactForce(self.model, self.data, i, res)
+                    # contact frame: first axis is the normal (column 0)
+                    frame = np.asarray(c.frame).reshape(3, 3)
+                    loads[j] += abs(res[0] * frame[2, 0])
+        return loads[0], loads[1]
+
+    def foot_slip(self) -> float:
+        """Mean horizontal speed (m/s) of the foot contact points.
+
+        Zero for a planted or purely rolling contact, positive when the sole
+        is skating along the ground. Used by the walk reward to reject
+        sliding gaits rather than rewarding forward drift at any cost.
+        """
+        slips = []
+        res = np.zeros(6)
+        for i in range(self.data.ncon):
+            c = self.data.contact[i]
+            gid = None
+            for g in self.foot_geoms:
+                if c.geom1 == g or c.geom2 == g:
+                    gid = g
+                    break
+            if gid is None:
+                continue
+            mujoco.mj_objectVelocity(self.model, self.data,
+                                     mujoco.mjtObj.mjOBJ_GEOM, gid, res, 0)
+            rpos = c.pos - self.data.geom_xpos[gid]
+            vlin = res[3:6] + np.cross(res[0:3], rpos)
+            slips.append(float(math.hypot(vlin[0], vlin[1])))
+        return float(np.mean(slips)) if slips else 0.0
 
     def servo_load(self) -> float:
         """Peak actuator force as a fraction of its limit (1.0 = saturated)."""
@@ -515,13 +552,47 @@ GETUP_STAGES = ((0.5, "reoriented"), (0.7, "over_feet"), (0.9, "standing"))
 #     still won. Here alive + action penalties total < 1.5 per episode.
 GETUP = {
     "up_w": 2.0,          # 1.2 up span -> 2.4, the dominant potential
-    "height_w": 8.0,      # 0.11 m -> 0.9, about one stage
+    "height_w": 10.0,     # 0.11 m -> 1.1, about one stage
     "support_w": 0.5,     # potential for putting a foot on the ground
     "bearing_w": 0.002,   # per step, <= 0.8 over 400 steps at full weight
+    "stand_w": 0.03,      # dense bonus near true standing height/attitude
     "power_w": 1e-4,      # ~3 W mean -> 0.12 over an episode
     "action_w": 2e-4,     # random policy ~7 units/step -> <= 0.6
     "alive": 1e-3,        # 0.4/episode, a sixth of the up potential
     "stage_bonus": (0.5, 1.0, 2.0),   # 3.5 for the full stand
+    # True standing test. The old success test was only "up > 0.9 with one
+    # foot touching", which latched a robot propped upright on its torso
+    # bottom at z~0.10 m (half standing height). These thresholds require the
+    # torso at standing height, nearly vertical, both feet loaded, and low
+    # root speed, held for standing_steps.
+    "stand_up": 0.95,
+    "stand_height_tol": 0.03,
+    "stand_load_frac": 0.8,
+    "stand_min_foot_load_frac": 0.1,
+    "stand_ang_speed": 1.0,
+    "stand_vert_speed": 0.15,
+}
+
+# Walk reward v5: physical-realism retrain after the v1 policy turned out to
+# lean ~15 deg and saturate 2 Nm swing/roll torque for >60% of contacts while
+# skating at 0.17 m/s contact slip. v1 paid ~10/step for forward progress
+# against ~0.3/step posture/torque shaping, so it bought speed with servo
+# destruction. v5 keeps the forward term but adds direct costs for torque
+# demand, foot slip, posture tilt, crouching and action chatter; the servos
+# are expected to be rated around 2 Nm (DS3218 class) and stay well below it.
+WALK_V5 = {
+    "fwd_w": 2000.0,
+    "pitch_w": 3.0,        # per rad torso pitch
+    "roll_w": 1.5,         # per rad torso roll
+    "height_w": 8.0,       # per metre |z - standing_z|
+    "torque_w": 2.0,       # per sum((|tau|/limit)^2) over all 6 actuators
+    "slip_w": 4.0,         # per m/s mean foot-contact slip speed
+    "action_w": 0.02,      # per sum(a^2)
+    "smooth_w": 0.02,      # per sum|a - a_prev|
+    "support_w": 0.25,     # both feet in contact
+    "power_w": 0.01,       # per W actuator power
+    "alive": 0.5,
+    "fall_pen": 100.0,
 }
 
 
@@ -549,7 +620,8 @@ class TarsEnv:
                  battery_kg: float | None = None,
                  speed_torque: bool = False, deadband_deg: float = 0.0,
                  backlash_deg: float = 0.0, armature: float | None = None,
-                 upright_steps: int = 5, fallen_max_up: float = 0.3,
+                 upright_steps: int = 5, standing_steps: int = 25,
+                 fallen_max_up: float = 0.3,
                  latency_range: tuple[int, int] | None = None,
                  noise_scale: float = 1.0,
                  torque_range: tuple[float, float] | None = None,
@@ -622,6 +694,7 @@ class TarsEnv:
         self._last_ctrl = np.zeros(6)
         # getup: upright counts as up-axis > 0.9 for this many steps in a row
         self.upright_steps = upright_steps
+        self.standing_steps = standing_steps
         self.upright_up = GETUP_STAGES[-1][0]
         self.fallen_max_up = fallen_max_up
         self._last_up = 0.0
@@ -637,6 +710,8 @@ class TarsEnv:
         self._stage_times: list = [None] * len(GETUP_STAGES)
         self._last_support = 0.0
         self._max_up = 0.0
+        self._max_z = 0.0
+        self._min_stand_height_err = 0.0
         # the wide joint's full travel is usable; the stock joint stays at the
         # original +-0.6 rad action scale
         self.swing_scale = 0.6
@@ -791,6 +866,8 @@ class TarsEnv:
         self._stage_times = [None] * len(GETUP_STAGES)
         self._last_support = 0.0
         self._max_up = self._last_up
+        self._max_z = self._last_z
+        self._min_stand_height_err = abs(self._last_z - self.sim.standing_z)
         self._last_action = np.zeros(6)
         self._last_ctrl = np.zeros(6)
         self.init_up = self._last_up
@@ -867,6 +944,39 @@ class TarsEnv:
                 - 0.001 * self.sim.power()
                 + alive + support - smooth_w * jerk
             )
+        elif self.reward_preset == "v5":
+            # Physical-realism walk reward. Forward progress stays the main
+            # term, but posture, height, actuator torque demand, contact slip
+            # and chatter are charged every step. The old v1 reward bought
+            # speed with a 15 deg permanent lean and >60% torque saturation
+            # while the planted feet skated at ~0.17 m/s.
+            c = WALK_V5
+            dx = pos[0] - x0
+            roll = self.sim.roll()
+            limits = np.maximum(
+                np.abs(self.sim.model.actuator_forcerange[:, 0]), 1e-6)
+            tau_ratio = np.abs(self.sim.data.actuator_force) / limits
+            torque_sq = float(np.sum(np.minimum(tau_ratio, 1.0) ** 2))
+            slip = self.sim.foot_slip()
+            reward = (
+                c["fwd_w"] * dx
+                - c["pitch_w"] * abs(pitch)
+                - c["roll_w"] * abs(roll)
+                - c["height_w"] * abs(pos[2] - self.sim.standing_z)
+                - c["torque_w"] * torque_sq
+                - c["slip_w"] * slip
+                - c["action_w"] * float(np.sum(a * a))
+                - c["smooth_w"] * action_delta
+                - c["power_w"] * self.sim.power()
+                + c["support_w"] * (1.0 if (cl and cr) else 0.0)
+                + c["alive"]
+            )
+            if self.straight_weight:
+                dy = pos[1] - self._walk_y0
+                yaw_err = _norm(self.sim.yaw() - self._walk_yaw0)
+                reward -= self.straight_weight * (
+                    (dy / 0.20) ** 2 + (yaw_err / 0.35) ** 2)
+            fall_pen = c["fall_pen"]
         else:
             dx = pos[0] - x0
             reward = (
@@ -889,7 +999,11 @@ class TarsEnv:
         if fell:
             reward -= fall_pen     # falling is not a locomotion strategy
         done = fell or self.n_steps >= self.max_steps
-        info = {"x": float(pos[0]), "z": float(pos[2]), "pitch": float(pitch)}
+        info = {"x": float(pos[0]), "z": float(pos[2]), "pitch": float(pitch),
+                "roll": float(self.sim.roll()), "up": float(self.sim.up()),
+                "slip": float(self.sim.foot_slip()),
+                "servo_load": self.sim.servo_load(),
+                "support": bool(cl and cr)}
         return self.obs(pose), float(reward), done, info
 
     def _getup_step(self, a: np.ndarray, pose, action_delta: float):
@@ -908,13 +1022,23 @@ class TarsEnv:
         up = self.sim.up()
         z = float(pos[2])
         cl, cr = self.sim.contacts()
+        fl, fr = self.sim.foot_loads()
         support = 1.0 if (cl or cr) else 0.0
-        bearing = min(1.0, self.sim.foot_load() / max(self.weight_n, 1e-6))
+        bearing = min(1.0, (fl + fr) / max(self.weight_n, 1e-6))
+        # Dense attractor toward the actual standing pose: torso at standing
+        # height (not propped on its bottom), near vertical, weight on feet.
+        # This gives gradient all the way up from the old z~0.10 local optimum.
+        z_err = z - self.sim.standing_z
+        height_score = max(0.0, 1.0 - abs(z_err) / 0.04)
+        attitude_score = max(0.0, up) ** 2
+        load_score = min(1.0, (fl + fr) / max(self.weight_n, 1e-6))
+        stand_score = height_score * attitude_score * load_score
         reward = (
             c["up_w"] * (up - self._last_up)
             + c["height_w"] * (z - self._last_z)
             + c["support_w"] * (support - self._last_support)
             + c["bearing_w"] * bearing
+            + c["stand_w"] * stand_score
             - c["power_w"] * self.sim.power()
             - c["action_w"] * action_delta
             - c["action_w"] * float(np.abs(a).sum())
@@ -924,18 +1048,38 @@ class TarsEnv:
         self._last_z = z
         self._last_support = support
         self._max_up = max(self._max_up, up)
-        # A stage counts only when it is a stable state, not a bounce: low
-        # root angular speed, not above standing height, and (for "over feet"
-        # and "standing") a foot actually on the ground. Without this, the
-        # one-step reset settle can fling a do-nothing robot through up > 0.7.
+        self._max_z = max(self._max_z, z)
+        self._min_stand_height_err = min(
+            self._min_stand_height_err, abs(z_err))
+        # A stage counts only when it is a stable state, not a bounce.
         ang_speed = float(np.linalg.norm(self.sim.data.qvel[3:6]))
+        vert_speed = abs(float(self.sim.data.qvel[2]))
         stable = (ang_speed < 3.0
                   and z <= self.sim.standing_z + 0.03)
+        standing_ok = (
+            up > c["stand_up"]
+            and abs(z_err) <= c["stand_height_tol"]
+            and cl and cr
+            and fl >= c["stand_min_foot_load_frac"] * self.weight_n
+            and fr >= c["stand_min_foot_load_frac"] * self.weight_n
+            and (fl + fr) >= c["stand_load_frac"] * self.weight_n
+            and ang_speed < c["stand_ang_speed"]
+            and vert_speed < c["stand_vert_speed"]
+        )
         for i, thr in enumerate(self.stage_thresholds):
-            ok = up > thr and stable and (i == 0 or support > 0)
+            last = i == len(self.stage_thresholds) - 1
+            if last:
+                # True standing, not just upright with a foot grazing: at
+                # standing height, both feet loaded, quiet, held for
+                # standing_steps (0.5 s).
+                ok = standing_ok
+                need = self.standing_steps
+            else:
+                ok = up > thr and stable and (i == 0 or support > 0)
+                need = self.upright_steps
             self._stage_counts[i] = self._stage_counts[i] + 1 if ok else 0
             if (not self._stage_reached[i]
-                    and self._stage_counts[i] >= self.upright_steps):
+                    and self._stage_counts[i] >= need):
                 self._stage_reached[i] = True
                 self._stage_times[i] = self.n_steps / CTRL_HZ
                 reward += c["stage_bonus"][i]
@@ -945,12 +1089,19 @@ class TarsEnv:
         success = self._stage_reached[-1]
         done = success or self.n_steps >= self.max_steps
         info = {"x": float(pos[0]), "z": z, "pitch": float(pitch),
-                "up": up, "max_up": self._max_up, "success": success,
+                "up": up, "max_up": self._max_up,
+                "max_z": self._max_z,
+                "min_height_err": self._min_stand_height_err,
+                "standing_ok": bool(standing_ok),
+                "stand_score": float(stand_score),
+                "success": success,
                 "stage": stage, "stages": list(self._stage_reached),
                 "stage_times": list(self._stage_times),
                 "support": support, "bearing": bearing,
+                "foot_loads": (float(fl), float(fr)),
                 "time_to_upright": (self._stage_times[-1] if success else None),
-                "servo_load": self.sim.servo_load()}
+                "servo_load": self.sim.servo_load(),
+                "slip": self.sim.foot_slip()}
         return self.obs(pose), float(reward), done, info
 
     def _turn_v4_step(self, a: np.ndarray, pose, action_delta: float,
