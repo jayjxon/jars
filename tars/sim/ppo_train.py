@@ -90,10 +90,10 @@ def policy_kwargs(g_sde: bool, net_arch: tuple[int, int]) -> dict:
     exploration with a small initial noise keeps the knife-edge biped from
     being kicked over before it learns to balance.
     """
-    kwargs: dict = {"net_arch": [net_arch[0]] * net_arch[1]}
-    if g_sde:
-        kwargs["log_std_init"] = -2
-    return kwargs
+    # A small initial exploration std keeps the knife-edge biped from being
+    # kicked over before it learns; this also applies to plain diagonal-
+    # Gaussian PPO (no gSDE), whose default log_std_init is 0 (std=1).
+    return {"net_arch": [net_arch[0]] * net_arch[1], "log_std_init": -2}
 
 
 def evaluate(model, vec_norm=None, torque_nm=None, seconds=8.0,
@@ -349,6 +349,10 @@ def warm_start_from_checkpoint(model, vec, prefix: Path,
             new_sd[key] = w
             expanded += 1
             loaded += 1
+        elif "log_std" in key:
+            # gSDE stores a feature-dependent log_std matrix; plain diagonal
+            # Gaussian stores a vector. Keep the fresh distribution's init.
+            continue
         else:
             raise SystemExit(
                 f"--init-from shape mismatch for {key}: "
