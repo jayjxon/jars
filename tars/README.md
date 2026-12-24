@@ -13,7 +13,10 @@ tars/
 │   ├── tars.xml          MuJoCo model (torso + 2 legs, swing + hidden lift DoF)
 │   ├── tars_sim.py       scripted gait baseline, RL env, capability battery, playback
 │   ├── train_policy.py   ARS training -> policy JSON + C header for the firmware
+│   ├── ppo_train.py      PPO training (gSDE, realism DR, checkpoint/resume)
+│   ├── benchmark_policy.py / getup_benchmark.py / turn_benchmark.py
 │   ├── visualize.py      render a run to mp4 (2D side view from joint states)
+│   ├── visualize_cad.py  replay a trained policy on the CAD STLs -> mp4
 │   └── policies/         trained policies
 ├── brain/
 │   ├── tars_persona.py   TARS voice + prompt composition

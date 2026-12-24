@@ -1,8 +1,10 @@
 {
-  "distance_m": 1.803,
-  "survived": true,
+  "distance_m": 1.164,
+  "survived": false,
   "max_servo_load": 1.0,
-  "pct_over_70_load": 76.0,
-  "action_jerk": 2.38,
-  "pitch_std_deg": 6.3
+  "pct_over_70_load": 72.3,
+  "action_jerk": 2.342,
+  "pitch_std_deg": 13.2,
+  "lateral_m": -0.429,
+  "yaw_end_deg": -52.2
 }

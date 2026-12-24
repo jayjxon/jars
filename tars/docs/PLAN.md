@@ -357,3 +357,31 @@ randomized like training.
   direction consistency, 0% within ±15 deg of 90 deg. Plateau at ~41 deg:
   more steps at v4/2 Nm/stock range won't reach 90 deg.
 - Continuing: walk -> 10M (bastion), getup -> 12M (jj-desktop).
+
+## 2026-12-23 evening - getup 16M crosses 85%, walk regression, CAD replay
+
+- **Getup `ppo_getup_wide_t20` 16M = 90% standing** (100 episodes, 8 s,
+  full realism + noise): reoriented 100%, over feet 98%, standing 90%,
+  mean time 3.55 s. Trajectory 6M 67% -> 8M 72% -> 12M 86% -> 16M 90%.
+  This clears the >85% getup target; keep 12M copy as fallback.
+- **Walk `ppo_walk_robust_t20` 10M regressed**: 100 ep full DR + realism +
+  noise = 26% survive / +1.035 m vs 5M 39% / +1.146 m. Drift: |lat|
+  0.237 m, |yaw| 28.8 deg, straightness 0.719, speed 0.226 m/s. Longer
+  continuation is not monotonically improving robustness.
+- **Straightness continuation** seeded from walk 10M with
+  `--straight-weight 1.0` to 14M (quadratic lateral/yaw penalty added in
+  `c59a5ee`); benchmark queued at completion.
+- **CAD animation (`tars/sim/visualize_cad.py`)**: replay any exported
+  policy JSON in the exact training dynamics (`TarsEnv`), copy qpos into a
+  visual-only MuJoCo model with the OpenSCAD STLs (binary STL cached),
+  render headless with EGL and encode mp4 via ffmpeg. Env options are read
+  from the policy's `env_options`, so DR/latency/torque match training.
+  Usage:
+  `nix develop .#sim -c python tars/sim/visualize_cad.py tars/sim/policies/ppo_walk_robust_t20.mlp.json -o /tmp/walk.mp4 --seed 1000`
+  `... ppo_getup_wide_t20.mlp.json -o /tmp/getup.mp4 --seed 0`
+  Caveat: CAD and sim proportions differ (torso 140 mm wide in CAD vs
+  60 mm in sim, leg is a 5 mm panel in CAD vs 60x50 box in sim, mesh
+  offsets approximate), so motion is the real trained sim motion but
+  geometry is illustrative (wide getup swings can visually clip the wide
+  CAD torso). Next CAD pass should reconcile dimensions with `tars.xml`
+  and collisions before using it for mechanical validation.
