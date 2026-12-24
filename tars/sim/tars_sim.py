@@ -683,7 +683,7 @@ GETUP = {
     "both_w": 0.03,       # per step both feet in contact (breaks one-foot prop)
     "neutral_w": 0.15,    # upright+planted legs brought under the torso:
                           # zero/neutral targets lift the torso to standing
-    "settle_action_w": 0.10,  # per sum|a| when upright + both feet planted:
+    "settle_action_w": 0.20,  # per sum|a| when upright (contact or airborne):
                               # settle to neutral targets so the torso rises
     "power_w": 1e-4,      # ~3 W mean -> 0.12 over an episode
     "action_w": 2e-4,     # random policy ~7 units/step -> <= 0.6
@@ -1615,9 +1615,9 @@ class TarsEnv:
             + 10.0 * (abs(self.sim.joint("lift_l"))
                       + abs(self.sim.joint("lift_r")))
         )
-        upright_both = both * max(0.0, up) ** 2
-        neutral_score = max(0.0, 1.0 - leg_out / 2.5) * upright_both
-        settle_action = c["settle_action_w"] * upright_both * float(
+        upright = max(0.0, up) ** 2
+        neutral_score = max(0.0, 1.0 - leg_out / 2.5) * upright
+        settle_action = c["settle_action_w"] * upright * float(
             np.abs(a).sum())
         reward = (
             c["up_w"] * (up - self._last_up)
