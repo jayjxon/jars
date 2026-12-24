@@ -678,13 +678,15 @@ GETUP = {
     "height_w": 12.0,     # 0.11 m -> 1.3, about one stage
     "support_w": 0.5,     # potential for putting a foot on the ground
     "bearing_w": 0.01,    # per step, <= 4 over 400 steps at full weight
-    "stand_w": 0.50,      # dense bonus near true standing height/attitude
+    "stand_w": 0.25,      # dense bonus near true standing height/attitude
     "stand_height_scale": 0.15,  # gradient spans the full 10 cm lift range
     "both_w": 0.03,       # per step both feet in contact (breaks one-foot prop)
+    "neutral_w": 0.15,    # upright+planted legs brought under the torso:
+                          # zero/neutral targets lift the torso to standing
     "power_w": 1e-4,      # ~3 W mean -> 0.12 over an episode
     "action_w": 2e-4,     # random policy ~7 units/step -> <= 0.6
     "alive": 1e-3,        # 0.4/episode, a sixth of the up potential
-    "stage_bonus": (0.5, 1.0, 30.0),  # 31.5 for the full stand
+    "stage_bonus": (0.5, 1.0, 20.0),  # 21.5 for the full stand
     # True standing test. The old success test was only "up > 0.9 with one
     # foot touching", which latched a robot propped upright on its torso
     # bottom at z~0.10 m (half standing height). These thresholds require the
@@ -1601,6 +1603,19 @@ class TarsEnv:
         load_score = min(1.0, (fl + fr) / max(self.weight_n, 1e-6))
         stand_score = height_score * attitude_score * load_score
         both = 1.0 if (cl and cr) else 0.0
+        # From an upright, both-feet-planted crouch with legs splayed, simply
+        # moving the joints toward neutral targets raises the torso to
+        # standing.  Reward that under-body leg posture explicitly; it is 0
+        # while lying/fallen and scales with upright attitude + double support.
+        leg_out = (
+            abs(self.sim.joint("swing_l")) + abs(self.sim.joint("swing_r"))
+            + abs(self.sim.joint("roll_l")) + abs(self.sim.joint("roll_r"))
+            + 10.0 * (abs(self.sim.joint("lift_l"))
+                      + abs(self.sim.joint("lift_r")))
+        )
+        neutral_score = (
+            max(0.0, 1.0 - leg_out / 2.5) * both * max(0.0, up) ** 2
+        )
         reward = (
             c["up_w"] * (up - self._last_up)
             + c["height_w"] * (z - self._last_z)
@@ -1608,6 +1623,7 @@ class TarsEnv:
             + c["bearing_w"] * bearing
             + c["both_w"] * both
             + c["stand_w"] * stand_score
+            + c["neutral_w"] * neutral_score
             - c["power_w"] * self.sim.power()
             - c["action_w"] * action_delta
             - c["action_w"] * float(np.abs(a).sum())
