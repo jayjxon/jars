@@ -729,25 +729,25 @@ WALK_V5 = {
 # on.  The policy must earn its forward reward with low tilt, low slip, no
 # saturated servos and a stable heading.
 WALK_V6 = {
-    "speed_w": 2000.0,     # per metre of progress, capped per step
+    "speed_w": 2500.0,     # per metre of progress, capped per step
     "target_speed": 0.18,  # m/s; extra speed earns no forward reward
     "pitch_w": 8.0,        # per rad torso pitch
-    "roll_w": 4.0,         # per rad torso roll
+    "roll_w": 3.0,         # per rad torso roll
     "height_w": 8.0,       # per metre |z - standing_z|
-    "torque_w": 2.5,       # per sum((|tau|/limit)^2)
+    "torque_w": 2.0,       # per sum((|tau|/limit)^2)
     "overload_ratio": 0.65,
     "overload_w": 8.0,     # per sum(max(|tau|/limit - ratio, 0)^2)
-    "slip_w": 15.0,        # per m/s mean foot-contact slip speed
+    "slip_w": 12.0,        # per m/s mean foot-contact slip speed
     "friction_allow": 0.70,
     "friction_w": 10.0,    # per max(peak ratio - allow, 0)^2
-    "action_w": 0.03,      # per sum(a^2)
-    "smooth_w": 0.03,      # per sum|a - a_prev|
-    "support_w": 0.15,     # both feet in contact
-    "power_w": 0.01,       # per W actuator power
-    "straight_w": 1.0,     # default straight-line cost (plus --straight-weight)
+    "action_w": 0.02,      # per sum(a^2)
+    "smooth_w": 0.02,      # per sum|a - a_prev|
+    "support_w": 0.03,     # both feet in contact (tiny: don't pay standing)
+    "power_w": 0.005,      # per W actuator power
+    "straight_w": 0.5,     # default straight-line cost (plus --straight-weight)
     "yaw_rate_w": 0.05,    # per (rad/s)^2 root yaw rate
-    "alive": 0.35,         # sustained upright time beats a 1 s lunge
-    "fall_pen": 300.0,     # a fall wipes out any short forward burst
+    "alive": 0.05,         # low: standing still must not out-earn walking
+    "fall_pen": 150.0,     # meaningful but not enough to freeze at standstill
 }
 
 
