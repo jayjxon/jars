@@ -1,20 +1,31 @@
 # TARS-mini status
 
-Audit 2026-12-23 evening (getup wide 16M, walk robust 10M, straightness continuation running).
-Hardware is not built. All policy numbers below are full-realism
-(`--torque 2.0 --speed-torque --deadband 1.5 --backlash 1.5 --armature 0.02
---latency-range 1 3`) unless stated.
+Audit 2026-12-23 late evening (after CAD replay review). Hardware is not built.
+All policy numbers below are full-realism (`--torque 2.0 --speed-torque
+--deadband 1.5 --backlash 1.5 --armature 0.02 --latency-range 1 3`) unless
+stated.
+
+**Correction to the earlier 16M getup result:** the "90% standing" number used
+a test that accepted any pose with up > 0.9 and one foot touching. It counted
+a robot propped upright on its torso bottom at z ~0.10 m (standing height is
+0.209 m) as standing. Under a true-standing test (below) the 16M policy is
+**0%**, and its 8 s replay ends propped at z ~0.10 m. That number is retracted
+pending the true-standing retrain. The walk 10M policy is also not realistic:
+it leans ~15 deg mean / 33 deg max and saturates 2 Nm swing/roll servos
+60-70% of the time while planted feet slip at ~0.17 m/s. Walk v5 reward and
+getup true-standing reward/criterion are implemented; retraining was started
+on jj-desktop but interrupted when the host went down.
 
 ## 1. Component state
 
 | Component | Verified | Unverified / missing / stale |
 |---|---|---|
 | Sim `sim/tars.xml`, `tars_sim.py` | `validate_physics.py` 11/11 (mass 1.64 kg, energy 0.22%, convergence 0.2 mm, determinism, CoM, penetration 0.24 mm). Surface DR (`--friction-range`, `--softness-range`) added and smoke-tested. | Box inertia; friction approximates backlash; sim swing range ±57° vs firmware ±166°. |
-| Walking policy | `ppo_walk_robust_t20` (2 Nm, gSDE 128x2, full realism + surface DR + sensor noise, 100 ep): 5M **39% survive**, +1.146 m; 10M **26% survive**, +1.035 m, speed 0.226 m/s, |lat| 0.237 m, |yaw| 28.8 deg, straightness 0.719. Straightness continuation (`--straight-weight 1.0`, 10M->14M) running. `ppo_real_ft2` fast/straight only in its training config. | Long continuation regressed robustness (39% -> 26%); far below 85% survival. Drift is large: straightness 0.72, only ~14% end within +-5 deg yaw. `ppo_real_ft2`: +armature 0.02 -> 0%, +latency 1-3 -> 30%, +both -> 0%. |
+| Walking policy | `ppo_walk_robust_t20` (2 Nm, gSDE 128x2, full realism + surface DR + sensor noise, 100 ep): 5M **39% survive**, +1.146 m; 10M **26% survive**, +1.035 m, speed 0.226 m/s, |lat| 0.237 m, |yaw| 28.8 deg, straightness 0.719. 10M dynamics audit: peak torque 2.0 Nm saturated 60-70% of time, mean power 7.2 W, pitch mean 15.5 deg / max 32.8 deg, contact slip mean 0.17 m/s (76% of contacts > 0.05 m/s), friction ratio mean 0.38 / max 0.82. Walk v5 reward (`--reward v5`) now charges pitch/roll, height error, torque^2, contact slip, action chatter and power while keeping forward progress; retrain started 10M->14M, interrupted by jj-desktop outage. | Long continuation regressed robustness (39% -> 26%); far below 85% survival, and the gait is physically implausible (leaning, saturated servos, skating feet). Drift is large: straightness 0.72, only ~14% end within +-5 deg yaw. `ppo_real_ft2`: +armature 0.02 -> 0%, +latency 1-3 -> 30%, +both -> 0%. Need v5 result + >=100 ep full-realism benchmark including new realism diagnostics. |
 | Turn policy | `ppo_turn_real_t20` (full realism + noise): 2M 41.5 ± 11.8 deg / 98% survive; 4M 40.7 ± 12.9 deg / 92% survive, 100% direction consistency. | Plateau at ~41 deg of 90 deg target, **0% success** under full realism; more steps/reward v4 at 2 Nm stock range do not help. `ppo_turn_v4_t20` ideal-servo 72.8 deg is an artifact. Needs reward/strategy rework or chaining two ~41 deg pivots. |
-| Getup / self-right | `ppo_getup_wide_t20` at 16M (2 Nm, wide ±166°, full realism, 100 ep, 8 s, noise): **90% standing**, 98% over feet, 100% reoriented. Progress: 6M 67%, 8M 72%, 12M 86%, 16M 90%. | 2 Nm swing+roll required (1.08 Nm -> 35%). Benchmark must use `--duration 8` (5 s truncates recoveries). Mechanism uses wide legs as outriggers around a narrow torso (sim 60 mm, hips ±70 mm); CAD torso is 140 mm wide, so CAD replay clips in wide swings. |
+| Getup / self-right | `ppo_getup_wide_t20` at 16M: old up-axis stage metrics reoriented 100%, over feet 98%; **old "90% standing" is invalid/retracted**. Strict true-standing test (100 ep, 8 s, full realism + noise, noise): **0% true standing**, 0% final standing, final z mean 0.100 m (standing 0.209), max z ~0.199 (transient), final both-foot contact 26%. True-standing criterion now requires up > 0.95, |z - standing_z| <= 0.03, both feet contact with total load >= 0.8 weight (each >= 0.1 weight), root ang speed < 1 rad/s, vertical speed < 0.15 m/s, held 25 steps (0.5 s); benchmark steps full duration even after success. Dense stand attractor (`stand_w` 0.03/step) added to reward; true-standing retrain 16M->20M started, interrupted by jj-desktop outage. | Needs retrain to genuinely stand: old policy reaches near-standing height transiently but ends propped on torso bottom. 2 Nm swing+roll required (1.08 Nm -> 35%). Benchmark must use `--duration 8` and `--episodes >= 100`. Mechanism uses wide legs as outriggers around a narrow torso (sim 60 mm, hips ±70 mm); CAD torso is 140 mm wide, so CAD replay clips in wide swings unless `--geometry sim` is used. |
 | Trainers `train_policy.py`, `ppo_train.py` | Checkpoint/resume, gSDE, arch flags, getup curriculum, surface DR; `evaluate()` forwards every env option. | PPO is seed-sensitive; hyperparameter sweep partial. |
-| Benchmark `benchmark_policy.py`, `eval_report.py`, `turn_benchmark.py`, `getup_benchmark.py` | All three standalone benchmarks now forward full servo realism. `eval_report.py` has bootstrap/Wilson CIs + Welch/Fisher. | 20-episode default is still noisy (use >=50-100); no regression test pins results. |
+| Benchmark `benchmark_policy.py`, `eval_report.py`, `turn_benchmark.py`, `getup_benchmark.py` | All three standalone benchmarks now forward full servo realism. Walk benchmark now reports pitch/roll mean, height error, torque^2, slip and over-70% load fraction. Getup benchmark reports true standing, final standing, final/max z and height error; steps full duration; supports surface DR flags. `eval_report.py` has bootstrap/Wilson CIs + Welch/Fisher. | 20-episode default is still noisy (use >=50-100); no regression test pins results. |
 | Servo realism | Speed-torque net-force clamp matches MG996R datasheet; deadband/backlash/armature/latency flags all validated. | Values (deadband 1.5°, backlash 1.5°, armature 0.02 kg·m², 20-60 ms) are estimates pending bench measurement. |
 | Firmware POLICY `firmware/tars_gait/` | Compiles clean for ESP32-S3 (arduino-cli, esp32 core 4.0.0, 3 FQBNs, 11% flash / 7% RAM). Fall-stop hardened, 26/26 host checks. | `policy.h` absent; **MLP path ignores `obs_mean`/`obs_std`** — fix before deploying any PPO policy. Contact/root-velocity/height obs are zeros. Flashing + all calibration need hardware. |
 | Encoders | AS5600-over-TCA9548A code, backlash/stuck reporting, per-joint fallback. | Never run on hardware; `ENC_ZERO_DEG`/`ENC_SIGN`/`ENC_SCALE` unset; WIRING.md has no mux section. |
@@ -23,7 +34,7 @@ Hardware is not built. All policy numbers below are full-realism
 | Persona/dials | 11/11 dial tests pass. | Voice untuned (Live default Zephyr; Charon recommended, not applied). |
 | Tools/display `tars_tools.py` | Registry, mock robot, envelope checks; covered by tests. | Real serial untested; `get_status` returns placeholders; face is console-only (no SSD1306). |
 | MCP `mcp/tars_mcp.py` | Smoke-tested: initialize, tools/list, tools/call OK. | No automated tests; never used with a real robot. |
-| CAD `tars/cad/tars_mini.scad` | First parametric frame committed: hip/leg/foot/torso, derived from `tars.xml` (140 mm hip spacing, 228 mm hip height, 90x50x12 foot); parts watertight (`check_stl.py`). **`sim/visualize_cad.py` replays trained policies on the CAD meshes** (MuJoCo EGL -> mp4). | **Not validated for assembly**: hip servo bays are all the same envelope (roll/swing/lift orientation unclear; swing bay needs ~43 mm Y), no hip roll/lift linkages, no mounts for PCA9685/ESP32/Pi/IMU/encoders/INA226, no wire routing beyond one cable notch, battery bay nominal only, fan/vent silhouettes only, mass/balance not closed. Printing now would waste filament. Also CAD/sim geometry differs (torso 140 mm wide vs 60 mm sim; flat 5 mm leg panel vs 60x50 box), so replay is exact trained joint motion on approximate CAD geometry. |
+| CAD `tars/cad/tars_mini.scad` | First parametric frame committed: hip/leg/foot/torso, derived from `tars.xml` (140 mm hip spacing, 228 mm hip height, 90x50x12 foot); parts watertight (`check_stl.py`). **`sim/visualize_cad.py` replays trained policies on the CAD meshes** (MuJoCo EGL -> mp4); `--geometry sim` renders exact `tars.xml` box proportions, and getup replays now render the full episode duration instead of stopping at transient success. | **Not validated for assembly**: hip servo bays are all the same envelope (roll/swing/lift orientation unclear; swing bay needs ~43 mm Y), no hip roll/lift linkages, no mounts for PCA9685/ESP32/Pi/IMU/encoders/INA226, no wire routing beyond one cable notch, battery bay nominal only, fan/vent silhouettes only, mass/balance not closed. Printing now would waste filament. Also CAD/sim geometry differs (torso 140 mm wide vs 60 mm sim; flat 5 mm leg panel vs 60x50 box), so CAD replay is exact trained joint motion on approximate CAD geometry; use `--geometry sim` to see what physics actually runs. |
 | Docs | PLAN, STATUS, BOM, README, CAD README, TESTING, memory updated. | WIRING stale (4-servo diagram, no hip roll/encoders/MPU/mux/INA226, "Pi 5" UART table, 10 A UBEC); no assembly or flashing guide. |
 
 ## 2. Order-and-build readiness
@@ -80,9 +91,11 @@ INA226, Pi 5, and don't order prints until the CAD is validated.
 
 ## 4. Ranked before first power-on
 
-1. **Get realism-trained policies.** Walk robust + turn are training now;
-   getup at 60% needs more steps/analysis. Gate each on a >=100-episode
-   full-realism benchmark.
+1. **Get realism-trained policies.** Walk v5 (physical realism) and getup
+   true-standing retrains were interrupted by jj-desktop going down; resume
+   from checkpoints when it is back. Gate each on a >=100-episode
+   full-realism benchmark (walk also reports slip/torque/pitch; getup must use
+   `--duration 8` and true standing).
 2. **Fix MLP normalization in `policy_runtime.h`/`gen_policy_header.py`** or
    deploy only linear policies; otherwise POLICY is not the sim policy.
 3. Settle servo/bracket choice against 2 Nm swing+roll (MG996R 1.08 Nm is

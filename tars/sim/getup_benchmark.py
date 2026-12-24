@@ -129,7 +129,7 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
     return {
         "policy": Path(path).name,
         "episodes": episodes,
-        # Backward-compatible headline: stage 3 is the old success test.
+        # Headline: true standing (stage 3), held for the full 0.5 s.
         "success_pct": stage_rows[-1]["success_pct"],
         "time_to_upright_mean_s": float(times_arr.mean()) if times_arr.size else None,
         "time_to_upright_median_s": float(np.median(times_arr)) if times_arr.size else None,

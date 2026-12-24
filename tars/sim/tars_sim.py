@@ -1014,8 +1014,9 @@ class TarsEnv:
         it has no first-order gradient when the swing axis is vertical (lying
         on a side), so torso height and foot load break that symmetry: raising
         the COM or loading a foot pays even before the attitude changes.
-        Success is latched per stage (GETUP_STAGES) after upright_steps above
-        the threshold; stage 3 (up > 0.9) ends the episode as before.
+        Success is latched per stage (GETUP_STAGES) after the hold time; the
+        final stage requires true standing at standing height with both feet
+        loaded, not just up > 0.9 with a grazing foot.
         """
         c = GETUP
         pos, pitch = pose

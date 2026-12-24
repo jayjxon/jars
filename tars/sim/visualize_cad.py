@@ -150,6 +150,64 @@ def visual_xml(meshdir: Path) -> str:
 </mujoco>"""
 
 
+def sim_visual_xml() -> str:
+    """Visual-only model with the exact tars.xml collision-box proportions.
+
+    The CAD shell is still a rough first pass (wide torso, thin leg panel),
+    so this mode shows the geometry the physics actually sees: 100x60x200 mm
+    torso, 60x50x200 mm leg boxes at y=+-70 mm, 90x50x12 mm feet.
+    """
+    return """<mujoco model="tars-mini-sim-boxes">
+  <compiler angle="radian" autolimits="true"/>
+  <option timestep="0.001" gravity="0 0 0"/>
+  <visual>
+    <global offwidth="2560" offheight="1440"/>
+    <headlight ambient="0.30 0.30 0.30" diffuse="0.55 0.55 0.55" specular="0.25 0.25 0.25"/>
+    <map znear="0.01" zfar="30"/>
+    <quality shadowsize="2048"/>
+  </visual>
+  <asset>
+    <texture name="sky" type="skybox" builtin="gradient"
+             rgb1="0.11 0.13 0.17" rgb2="0.015 0.015 0.02" width="512" height="3072"/>
+    <texture name="grid" type="2d" builtin="checker"
+             rgb1="0.24 0.26 0.29" rgb2="0.20 0.22 0.25" width="256" height="256"
+             mark="edge" markrgb="0.33 0.35 0.39"/>
+    <material name="floor_mat" texture="grid" texrepeat="10 10" reflectance="0.05"/>
+  </asset>
+  <worldbody>
+    <light pos="1 -1 2" dir="-0.4 0.4 -1" directional="true"
+           diffuse="0.55 0.55 0.55" specular="0.2 0.2 0.2" castshadow="false"/>
+    <geom name="floor" type="plane" size="8 8 0.05" material="floor_mat"
+          contype="0" conaffinity="0"/>
+    <body name="torso" pos="0 0 0.228">
+      <freejoint name="root"/>
+      <geom name="torso_g" type="box" size="0.05 0.03 0.10"
+            rgba="0.82 0.82 0.77 1"/>
+      <geom name="battery_g" type="box" size="0.035 0.02 0.025" pos="0 0 -0.07"
+            rgba="0.25 0.35 0.55 1"/>
+      <body name="leg_l" pos="0 0.07 0">
+        <joint name="lift_l" type="slide" axis="0 0 1" range="-0.025 0.025"/>
+        <joint name="roll_l" type="hinge" axis="1 0 0" range="-0.14 0.5"/>
+        <joint name="swing_l" type="hinge" axis="0 1 0" range="-1.0 1.0"/>
+        <geom name="leg_l_g" type="box" size="0.03 0.025 0.10" pos="0 0 -0.10"
+              rgba="0.36 0.55 0.76 1"/>
+        <geom name="foot_l_g" type="box" size="0.045 0.025 0.006" pos="0 0 -0.206"
+              rgba="0.13 0.14 0.16 1"/>
+      </body>
+      <body name="leg_r" pos="0 -0.07 0">
+        <joint name="lift_r" type="slide" axis="0 0 1" range="-0.025 0.025"/>
+        <joint name="roll_r" type="hinge" axis="1 0 0" range="-0.5 0.14"/>
+        <joint name="swing_r" type="hinge" axis="0 1 0" range="-1.0 1.0"/>
+        <geom name="leg_r_g" type="box" size="0.03 0.025 0.10" pos="0 0 -0.10"
+              rgba="0.88 0.53 0.24 1"/>
+        <geom name="foot_r_g" type="box" size="0.045 0.025 0.006" pos="0 0 -0.206"
+              rgba="0.13 0.14 0.16 1"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>"""
+
+
 def _env_kwargs(data: dict, seconds: float) -> dict:
     """Reconstruct the training/eval TarsEnv options from policy metadata."""
     opts = dict(data.get("env_options") or {})
@@ -171,7 +229,7 @@ def _env_kwargs(data: dict, seconds: float) -> dict:
 
 def render(policy_path: Path, out_path: Path, seed: int, seconds: float,
            width: int, height: int, fps: int, azimuth: float,
-           elevation: float, distance: float) -> dict:
+           elevation: float, distance: float, geometry: str = "cad") -> dict:
     import mujoco
 
     data = json.loads(policy_path.read_text())
@@ -182,8 +240,11 @@ def render(policy_path: Path, out_path: Path, seed: int, seconds: float,
     obs = env.reset(randomize=True)
     x0 = env.sim.pose()[0][0]
 
-    mesh_dir = _prepare_meshes()
-    vm = mujoco.MjModel.from_xml_string(visual_xml(mesh_dir))
+    if geometry == "cad":
+        mesh_dir = _prepare_meshes()
+        vm = mujoco.MjModel.from_xml_string(visual_xml(mesh_dir))
+    else:
+        vm = mujoco.MjModel.from_xml_string(sim_visual_xml())
     vd = mujoco.MjData(vm)
     renderer = mujoco.Renderer(vm, height, width)
     cam = mujoco.MjvCamera()
@@ -272,6 +333,9 @@ def main():
                     help="camera azimuth deg (0/90/180/270 orbit)")
     ap.add_argument("--elevation", type=float, default=-18.0)
     ap.add_argument("--distance", type=float, default=0.72)
+    ap.add_argument("--geometry", choices=["cad", "sim"], default="cad",
+                    help="cad = OpenSCAD shell meshes (approximate, wide torso/"
+                         "thin legs); sim = exact tars.xml box proportions")
     args = ap.parse_args()
 
     data = json.loads(args.policy.read_text())
@@ -279,7 +343,8 @@ def main():
         args.seconds = float(data.get("seconds", 8.0))
     render(args.policy, args.out, args.seed, args.seconds,
            args.width, args.height, args.fps,
-           args.azimuth, args.elevation, args.distance)
+           args.azimuth, args.elevation, args.distance,
+           geometry=args.geometry)
 
 
 if __name__ == "__main__":

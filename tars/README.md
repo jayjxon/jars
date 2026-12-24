@@ -183,14 +183,16 @@ Read `docs/PLAN.md` for phases, `docs/BOM.md` for the shopping list, and
   1.64 kg). At 21-35 W, runtime is ~1.6 h on 5200 mAh, ~1.0 h on 3300, ~0.7 h
   on 2200; charging ~1.4 h on the 50 W charger (smaller packs ~1.1 h at 1C).
   The 5200 keeps the policy in its trained regime for +$15.
-- **Self-righting: task exists, policy doesn't.** The sim now has a `getup`
-  task (random fallen poses in all four attitudes, potential-based upright +
-  height reward, success = up-axis > 0.9 for 5 steps, IMU + joint
-  observations only) plus `getup_benchmark.py` and `self_right.py`
-  (getup -> walk handover). It is implemented but NOT yet trained, so the
-  robot still cannot get up. The movie TARS has four independently
-  articulating segments; ours doesn't. Practical answer for now: pick it up,
-  or train the getup policy.
+- **Self-righting: task, reward and benchmark exist; policy not yet working.**
+  The sim has a `getup` task (random fallen poses in all four attitudes,
+  potential-based upright + height reward with a true-standing hold, IMU +
+  joint observations only), `getup_benchmark.py` (reports per-stage success,
+  final standing and height) and `self_right.py` (getup -> walk handover).
+  The old wide-joint policy's reported 90% "standing" was retracted: it
+  propped on the torso bottom at z ~0.10 m versus 0.209 m standing height,
+  scoring 0% under true standing. True-standing retrain pending. The movie
+  TARS has four independently articulating segments; ours doesn't. Practical
+  answer for now: pick it up.
 - **Voice is untuned.** No `speech_config` is set, so the Live API default
   (Zephyr, bright) speaks. Charon (lowest, most even) is the recommended
   TARS-like voice from the verified 30-voice catalog, not yet applied.

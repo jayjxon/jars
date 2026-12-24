@@ -385,3 +385,45 @@ randomized like training.
   geometry is illustrative (wide getup swings can visually clip the wide
   CAD torso). Next CAD pass should reconcile dimensions with `tars.xml`
   and collisions before using it for mechanical validation.
+
+## 2026-12-23 late evening - CAD replay audit: getup 90% retracted, realism reward v5
+
+- **The getup "90% standing" result was a metric bug, now retracted.** The
+  success test only asked for up-axis > 0.9 with one foot contact for 5 steps.
+  It latched a pose propped upright on the torso bottom at z ~0.10 m (standing
+  height is 0.209 m). The 8 s CAD replay showed the policy never actually
+  stands, and the replay stopped at 6.04 s only because `done=success` latched
+  at step 300. Strict audit of `ppo_getup_wide_t20` 16M (100 episodes, 8 s,
+  full realism + noise) under a true-standing test (up > 0.95, |z - 0.209| <=
+  0.03 m, both feet loaded >= 0.8 of weight, low root speed, held 0.5 s):
+  **0%**; final z mean 0.100 m, final both-foot contact 26%.
+- **True-standing criterion and reward wired in.** `GETUP` now has explicit
+  stand thresholds; `_getup_step` only latches stage 3 after the 25-step hold,
+  and adds a dense stand attractor (`stand_w` 0.03/step) toward standing
+  height + upright attitude + foot load. `getup_benchmark.py` steps the full
+  duration even after success and reports `final_standing_pct`, final/max z
+  and height error; `visualize_cad.py` renders the full 8 s for getup.
+  Validated locally: a settled standing pose latches true standing in 30
+  steps, while the old 16M policy's final propped pose (z 0.103, up 0.51)
+  does not.
+- **Walk 10M motion is physically implausible.** Dynamics audit: peak torque
+  2.0 Nm saturated 60-70% of the time, mean power 7.2 W, torso pitch mean
+  15.5 deg / max 32.8 deg, foot contact slip mean 0.17 m/s (76% of contacts
+  > 0.05 m/s), friction ratio mean 0.38 / max 0.82 near the mu limit. The CAD
+  replay was exact trained sim motion, but on approximate geometry and the
+  gait itself is a leaning, saturated shuffling skate.
+- **Walk v5 realism reward added** (`WALK_V5`, `--reward v5`): keeps
+  forward progress (2000/m) but charges pitch/roll, height error, torque^2,
+  contact slip, action chatter, power, with alive/support terms. Walk
+  benchmark now prints pitch/roll mean, height error, slip, torque^2 and
+  over-70%-load percentage. Retrain seeded from 10M->14M.
+- **CAD replay improvements:** `visualize_cad.py --geometry sim` renders the
+  exact `tars.xml` collision-box proportions (100x60x200 mm torso, 60x50x200
+  mm leg boxes, 90x50x12 mm feet) instead of the approximate OpenSCAD shell;
+  `--geometry cad` remains the default illustrative CAD mesh view. Old getup
+  replay verified full 8 s (201 frames @ 25 fps) ending propped with both feet
+  not loaded.
+- **Interrupted:** the walk v5 and getup true-standing retrains were started
+  on jj-desktop, which went down shortly afterwards. Resume from the newest
+  checkpoints there when it is reachable; update numbers after >=100-episode
+  full-realism benchmarks.
