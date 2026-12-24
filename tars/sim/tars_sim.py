@@ -844,7 +844,7 @@ WALK_V9 = {
 # Once the robot reaches the modest target speed, all remaining gradient goes
 # into the physical-cost denominator that scales the clean-gait bonus.
 WALK_V10 = {
-    "speed_w": 1500.0,     # per step at capped target speed
+    "speed_w": 3.0,        # reward/step at capped target speed
     "target_speed": 0.10,  # m/s realistic clean target
     "clean_w": 60.0,       # per-step bonus at zero physical cost
     "pitch_w": 10.0,       # per rad torso pitch
