@@ -36,7 +36,8 @@ import numpy as np
 os.environ.setdefault("MUJOCO_GL", "egl")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tars_sim import CTRL_HZ, TarsEnv  # noqa: E402
+from tars_sim import (CTRL_HZ, TarsEnv, full_realism_gaps,  # noqa: E402
+                      policy_env_options)
 from benchmark_policy import make_act_fn  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -210,19 +211,9 @@ def sim_visual_xml() -> str:
 
 def _env_kwargs(data: dict, seconds: float) -> dict:
     """Reconstruct the training/eval TarsEnv options from policy metadata."""
-    opts = dict(data.get("env_options") or {})
-    for key in ("latency_range", "torque_range", "friction_range",
-                "softness_range"):
-        if opts.get(key) is not None:
-            opts[key] = tuple(opts[key])
-    allowed = {
-        "sensor_noise", "mass_kg", "torque_nm", "reward_preset",
-        "roll_torque_nm", "battery_kg", "speed_torque", "deadband_deg",
-        "backlash_deg", "armature", "latency_range", "noise_scale",
-        "torque_range", "friction_range", "softness_range", "jitter_scale",
-        "wide", "straight_weight",
-    }
-    opts = {k: v for k, v in opts.items() if k in allowed}
+    opts = policy_env_options(data)
+    if "sensor_noise" not in opts:
+        opts["sensor_noise"] = True    # conservative legacy playback default
     opts["max_steps"] = int(round(seconds * CTRL_HZ))
     return opts
 
@@ -234,7 +225,12 @@ def render(policy_path: Path, out_path: Path, seed: int, seconds: float,
 
     data = json.loads(policy_path.read_text())
     task = data.get("task", "walk") or "walk"
-    env = TarsEnv(task=task, **_env_kwargs(data, seconds))
+    env_kwargs = _env_kwargs(data, seconds)
+    gaps = full_realism_gaps(env_kwargs)
+    if gaps:
+        print(f"WARNING {policy_path.name}: replay has realism gaps: "
+              + "; ".join(gaps), flush=True)
+    env = TarsEnv(task=task, **env_kwargs)
     act = make_act_fn(data, env)
     env.rng = np.random.default_rng(seed)
     obs = env.reset(randomize=True)
@@ -310,10 +306,15 @@ def render(policy_path: Path, out_path: Path, seed: int, seconds: float,
                   f"{env.sim.foot_loads()[1]:.1f} N")
     else:
         status = f"survived={survived}  up={up:+.2f}  z={z:.3f} m"
+    geom_note = ("cad (APPROXIMATE shell geometry; use --geometry sim for "
+                 "the exact collision boxes)" if geometry == "cad" else
+                 "sim (exact tars.xml collision boxes)")
     print(f"wrote {out_path}  {frames} frames @ {out_fps:g} fps  "
           f"task={task} seed={seed}  x={pos[0] - x0:+.2f} m  "
-          f"{status}  steps={env.n_steps}  size={width}x{height}")
-    return {"frames": frames, "survived": bool(survived), "up": up}
+          f"{status}  steps={env.n_steps}  size={width}x{height}  "
+          f"geometry={geom_note}")
+    return {"frames": frames, "survived": bool(survived), "up": up,
+            "realism_gaps": gaps}
 
 
 def main():
@@ -333,9 +334,10 @@ def main():
                     help="camera azimuth deg (0/90/180/270 orbit)")
     ap.add_argument("--elevation", type=float, default=-18.0)
     ap.add_argument("--distance", type=float, default=0.72)
-    ap.add_argument("--geometry", choices=["cad", "sim"], default="cad",
-                    help="cad = OpenSCAD shell meshes (approximate, wide torso/"
-                         "thin legs); sim = exact tars.xml box proportions")
+    ap.add_argument("--geometry", choices=["cad", "sim"], default="sim",
+                    help="sim = exact tars.xml collision-box proportions "
+                         "(default, what physics runs); cad = OpenSCAD shell "
+                         "meshes (approximate: wide torso/thin legs)")
     args = ap.parse_args()
 
     data = json.loads(args.policy.read_text())

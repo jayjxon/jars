@@ -21,7 +21,9 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tars_sim import CTRL_HZ, TarsEnv  # noqa: E402
+from tars_sim import (CTRL_HZ, TarsEnv, full_realism_gaps,  # noqa: E402
+                      policy_env_options)
+from benchmark_policy import make_act_fn  # noqa: E402
 
 
 class SimRunner(threading.Thread):
@@ -42,16 +44,21 @@ class SimRunner(threading.Thread):
             "episode": 0, "task": task, "cl": False, "cr": False}
 
     def run(self):
-        env = TarsEnv(max_steps=10**9, task=self.task, randomize=False)
-        A = mean = std = None
+        data = None
+        task = self.task
+        opts = {}
         if self.policy:
             data = json.loads(Path(self.policy).read_text())
-            A = np.array(data["A"])
-            mean = np.array(data["mean"])
-            std = np.array(data["std"])
-            if A.shape != (env.act_dim, env.obs_dim):
-                raise SystemExit(f"policy is {A.shape}, env expects "
-                                 f"({env.act_dim}, {env.obs_dim})")
+            task = data.get("task", self.task) or self.task
+            opts = policy_env_options(data)
+            if "sensor_noise" not in opts:
+                opts["sensor_noise"] = True
+            gaps = full_realism_gaps(opts)
+            if gaps:
+                print(f"WARNING {Path(self.policy).name}: replay has realism "
+                      f"gaps: " + "; ".join(gaps), flush=True)
+        env = TarsEnv(max_steps=10**9, task=task, randomize=False, **opts)
+        act = make_act_fn(data, env) if data is not None else None
 
         obs = env.reset()
         x0 = env.sim.pose()[0][0]
@@ -59,8 +66,8 @@ class SimRunner(threading.Thread):
         next_t = time.time()
 
         while not self.stop_flag:
-            if A is not None:
-                action = np.clip(A @ ((obs - mean) / (std + 1e-8)), -1, 1)
+            if act is not None:
+                action = act(obs)
             else:
                 phase += 2 * np.pi * 0.9 / CTRL_HZ
                 action = np.array([
@@ -92,7 +99,7 @@ class SimRunner(threading.Thread):
                     "load": round(load, 3),
                     "cl": bool(cl), "cr": bool(cr),
                     "episode": self.episode,
-                    "task": self.task,
+                    "task": task,
                 }
 
             if done:

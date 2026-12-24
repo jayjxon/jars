@@ -135,15 +135,28 @@ def t_ci(mean: float, sd: float, n: int) -> tuple[float, float]:
 
 # ---------------------------------------------------------------- data loading
 def run_policy(path: Path, episodes: int, duration: float, seed0: int,
-               noise: bool = True) -> dict:
-    """Same episode loop as benchmark_policy.benchmark, keeping every episode."""
+               noise: bool | None = None) -> dict:
+    """Same episode loop as benchmark_policy.benchmark, keeping every episode.
+
+    The policy JSON's stored env_options (servo realism, latency, surface DR,
+    obs masking) are reproduced unless an explicit noise override is given.
+    """
     from benchmark_policy import make_act_fn
-    from tars_sim import CTRL_HZ, TarsEnv
+    from tars_sim import (CTRL_HZ, TarsEnv, full_realism_gaps,  # noqa: E402
+                          policy_env_options)
 
     data = json.loads(path.read_text())
-    env = TarsEnv(max_steps=int(duration * CTRL_HZ),
-                  task=data.get("task", "walk"), sensor_noise=noise,
-                  obs_features=data.get("obs_features", "full"))
+    opts = policy_env_options(data)
+    if noise is not None:
+        opts["sensor_noise"] = bool(noise)
+    elif "sensor_noise" not in opts:
+        opts["sensor_noise"] = True
+    gaps = full_realism_gaps(opts)
+    if gaps:
+        print(f"WARNING {path.name}: full-realism gaps: " + "; ".join(gaps),
+              file=sys.stderr, flush=True)
+    env = TarsEnv(max_steps=int(round(duration * CTRL_HZ)),
+                  task=data.get("task", "walk"), **opts)
     act = make_act_fn(data, env)
     dists, speeds, survived = [], [], []
     for ep in range(episodes):
@@ -321,14 +334,19 @@ def main() -> None:
     r.add_argument("--episodes", type=int, default=100)
     r.add_argument("--duration", type=float, default=8.0)
     r.add_argument("--seed", type=int, default=1000)
-    r.add_argument("--no-noise", action="store_true")
+    r.add_argument("--noise", action=argparse.BooleanOptionalAction,
+                   default=None,
+                   help="override stored sensor noise (default: policy env_options)")
     i = sub.add_parser("ingest", help="benchmark_policy.py --json output files")
     i.add_argument("files", nargs="+", type=Path)
     args = ap.parse_args()
 
     if args.mode == "run":
+        if args.episodes < 100:
+            print(f"WARNING: --episodes {args.episodes} < 100 is noisy; "
+                  "decisions require >=100 episodes", flush=True)
         cfgs = [Config(run_policy(p, args.episodes, args.duration, args.seed,
-                                  noise=not args.no_noise))
+                                  noise=args.noise))
                 for p in args.policies]
     else:
         cfgs = [Config(rec) for f in args.files for rec in ingest(f)]

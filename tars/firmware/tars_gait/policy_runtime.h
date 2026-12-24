@@ -8,12 +8,14 @@
  * The observation layout mirrors TarsEnv.obs() in tars/sim/tars_sim.py:
  *
  *   [torso_dz, pitch, pitch_rate, (roll, roll_rate),
- *    6 joint pos, 6 joint vel, 3 root vel, (2 foot contacts),
+ *    6 joint pos, 6 joint vel, (3 root vel), (2 foot contacts),
  *    clock sin, clock cos]
  *
- * where the parenthesised parts only exist for obs_features roll/full and the
- * clock is always last. Joint order is lift_l, lift_r, swing_l, swing_r,
- * roll_l, roll_r in simulator units (metres for lift, radians for swing/roll).
+ * where roll exists for obs_features roll/full, foot contacts exist only for
+ * full on non-getup tasks, and getup policies omit the root-velocity pair
+ * entirely (TarsEnv deletes it). Clock is always last. Joint order is lift_l,
+ * lift_r, swing_l, swing_r, roll_l, roll_r in simulator units (metres for
+ * lift, radians for swing/roll).
  */
 #pragma once
 
@@ -32,7 +34,8 @@ struct PolicyInputs {
 
 // Fill one observation vector. Channels the robot cannot measure are zero.
 inline void layout_observation(const PolicyInputs &in, float *obs) {
-  static_assert(POLICY_OBS == 20 + 2 * (POLICY_HAS_ROLL ? 1 : 0)
+  static_assert(POLICY_OBS == 17 + 2 * (POLICY_HAS_ROLL ? 1 : 0)
+                              + 3 * (POLICY_HAS_ROOT_VEL ? 1 : 0)
                               + 2 * (POLICY_HAS_CONTACT ? 1 : 0),
                 "policy.h observation size does not match its feature flags");
   int i = 0;
@@ -45,7 +48,9 @@ inline void layout_observation(const PolicyInputs &in, float *obs) {
   }
   for (int j = 0; j < 6; j++) obs[i++] = in.joint[j];
   for (int j = 0; j < 6; j++) obs[i++] = 0.0f;  // joint velocities: not measured
-  for (int j = 0; j < 3; j++) obs[i++] = 0.0f;  // root linear velocity: not measured
+  if (POLICY_HAS_ROOT_VEL) {
+    for (int j = 0; j < 3; j++) obs[i++] = 0.0f;  // root linear velocity: not measured
+  }
   if (POLICY_HAS_CONTACT) {                     // no foot switches fitted
     obs[i++] = 0.0f;
     obs[i++] = 0.0f;
@@ -57,11 +62,22 @@ inline void layout_observation(const PolicyInputs &in, float *obs) {
 // One forward pass: observation -> six actions in [-1, 1].
 inline void policy_forward(const float *obs, float *action) {
 #if POLICY_IS_MLP
+  static_assert(POLICY_MLP_SIZES[0] == POLICY_OBS,
+                "MLP input does not match POLICY_OBS");
   static float bufA[POLICY_MAX_NODES];
   static float bufB[POLICY_MAX_NODES];
   float *cur = bufA;
   float *next = bufB;
-  for (int j = 0; j < POLICY_MLP_SIZES[0]; j++) cur[j] = obs[j];
+  for (int j = 0; j < POLICY_MLP_SIZES[0]; j++) {
+    float v = obs[j];
+    if (POLICY_MLP_USE_NORM) {
+      // Same VecNormalize transform and clip as TarsEnv evaluation.
+      v = (v - POLICY_MLP_MEAN[j]) / (POLICY_MLP_STD[j] + 1e-8f);
+      if (v < -10.0f) v = -10.0f;
+      else if (v > 10.0f) v = 10.0f;
+    }
+    cur[j] = v;
+  }
 
   int wOff = 0;
   int bOff = 0;

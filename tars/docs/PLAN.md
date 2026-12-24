@@ -427,3 +427,31 @@ randomized like training.
   on jj-desktop, which went down shortly afterwards. Resume from the newest
   checkpoints there when it is reachable; update numbers after >=100-episode
   full-realism benchmarks.
+
+
+## 2026-12-23 late — realism safeguards hardening
+
+- **Evaluation honesty:** `policy_env_options()` is now shared by walk/getup/
+  turn benchmarks, `eval_report.py`, `self_right.py`, `visualize_cad.py`,
+  `web_view.py` and `tars_sim.run_policy()`. It merges legacy top-level fields
+  under `env_options` (so old `torque_nm=1.08` policies are not replayed at
+  2 Nm), preserves explicit stored nulls, applies CLI overrides, converts
+  tuple options, and keeps getup roll-layout fallback. Unrecorded sensor noise
+  defaults on; all paths report `realism_gaps` + `surface_dr`. `web_view.py`
+  now also supports MLP policies with normalization.
+- **Training safeguards:** `ppo_train.py` refuses to train outside full
+  realism unless `--allow-unrealistic`; full realism now includes
+  `--hardware-obs` (privileged height/velocity/contact observations are
+  flagged as deployment gaps). Checkpoint `.config.json` records
+  task/seconds/env_options; resume refuses config drift unless
+  `--allow-config-change`. Legacy ARS prints a clear warning that it lacks
+  realism/hardware-obs options.
+- **Firmware:** MLP inference applies VecNormalize mean/std + clip; generated
+  headers encode task-aware observation layouts (getup drops root velocity,
+  contacts only on non-getup full; walk full 24/roll 22/basic 20, getup
+  roll/full 19/basic 17); `check_policy_runtime.py` passes all 10 Python/C++
+  forward/layout cases plus simulator `hardware_obs=True` layout parity.
+- **Regression coverage:** `validate_eval.py` 16/16 (env metadata merge,
+  override precedence, gap reporting, benchmark/eval parity, deterministic
+  replay, true-standing latch). Existing old policies are flagged
+  `hardware_obs=False` until retrained with `--hardware-obs`.

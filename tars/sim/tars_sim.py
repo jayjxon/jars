@@ -35,6 +35,100 @@ JOINT_NAMES = ("lift_l", "lift_r", "swing_l", "swing_r", "roll_l", "roll_r")
 
 _MODEL_CACHE: dict = {}
 
+# Every simulator/domain option that affects a policy's behaviour.  Exported
+# policies store these under "env_options" so benchmarks/replays can reproduce
+# the exact training conditions instead of silently evaluating in an easier
+# world (full torque, no DR, no latency, ...).
+ENV_OPTION_KEYS = (
+    "mass_kg", "torque_nm", "roll_torque_nm", "battery_kg",
+    "speed_torque", "deadband_deg", "backlash_deg", "armature",
+    "latency_range", "noise_scale", "torque_range", "friction_range",
+    "softness_range", "jitter_scale", "reward_preset", "straight_weight",
+    "obs_features", "obs_feedback", "hardware_obs", "sensor_noise",
+)
+_TUPLE_OPTIONS = ("latency_range", "torque_range", "friction_range",
+                  "softness_range")
+
+
+def policy_env_options(data: dict, overrides: dict | None = None) -> dict:
+    """Env kwargs recorded in a policy JSON, plus optional explicit overrides.
+
+    Old ARS/PPO JSONs have some fields at top level; PPO exports also store
+    the complete dict in ``env_options``.  Only options that were actually
+    recorded are returned (with explicit overrides applied), so an old policy
+    keeps the old env defaults while a new policy reproduces its training
+    domain instead of silently being benchmarked in an easier world.
+
+    Legacy observation fallback: getup policies predate the obs_features
+    field and trained on the roll-only 19-channel layout; walk/turn policies
+    defaulted to full (24 channels).  Keep that historical distinction.
+    """
+    # Legacy exports kept some or all options at top level (old ARS/PPO
+    # JSONs, e.g. torque_nm=1.08).  Treat those as fallback metadata, then
+    # overlay env_options so the complete stored dict stays authoritative
+    # (including an explicit null, which must not be resurrected from top
+    # level).  Finally apply non-None explicit CLI overrides.
+    opts = {k: data[k] for k in ENV_OPTION_KEYS
+            if k in data and data[k] is not None}
+    if "reward_preset" not in opts and "reward" in data:
+        opts["reward_preset"] = data["reward"]
+    opts.update(data.get("env_options") or {})
+    for k in ("obs_features", "obs_feedback", "hardware_obs", "sensor_noise",
+              "reward_preset", "straight_weight"):
+        if k not in opts and k in data:
+            opts[k] = data[k]
+    if "obs_features" not in opts or opts["obs_features"] is None:
+        opts["obs_features"] = ("roll" if data.get("task") == "getup"
+                                else "full")
+    for k, v in (overrides or {}).items():
+        if v is not None and k in ENV_OPTION_KEYS:
+            opts[k] = v
+    for k in _TUPLE_OPTIONS:
+        if opts.get(k) is not None:
+            opts[k] = tuple(opts[k])
+    return {k: v for k, v in opts.items()
+            if k in ENV_OPTION_KEYS and v is not None}
+
+
+def full_realism_gaps(opts: dict) -> list[str]:
+    """Missing/inadequate settings relative to the project's full realism.
+
+    The standard eval/delivery configuration is 2 Nm servo torque with the
+    MG996R speed-torque envelope, 1.5 deg deadband, 1.5 deg backlash, 0.02
+    kg m^2 armature, 1-3 control-step latency and sensor noise.  Surface DR
+    is checked separately because a policy trained without it has no honest
+    DR range to evaluate (see ``has_surface_dr``).
+    """
+    gaps = []
+    tau = opts.get("torque_nm")
+    if tau is None or abs(float(tau) - 2.0) > 1e-6:
+        gaps.append(f"torque_nm={tau!r} (need 2.0)")
+    if not bool(opts.get("speed_torque", False)):
+        gaps.append("speed_torque=False")
+    for key, want in (("deadband_deg", 1.5), ("backlash_deg", 1.5),
+                      ("armature", 0.02)):
+        val = opts.get(key)
+        if val is None or float(val) + 1e-9 < want:
+            gaps.append(f"{key}={val!r} (need >= {want})")
+    lat = opts.get("latency_range")
+    if (lat is None or len(lat) != 2
+            or float(lat[0]) > 1.0 or float(lat[1]) < 3.0):
+        gaps.append(f"latency_range={lat!r} (need to cover 1..3)")
+    if not bool(opts.get("sensor_noise", False)):
+        gaps.append("sensor_noise=False")
+    # The robot has no height/velocity/foot-switch sensors: firmware zeros
+    # these observation slots.  Training/evaluating with them masked is a
+    # separate full-realism requirement from the servo/contact envelope.
+    if not bool(opts.get("hardware_obs", False)):
+        gaps.append("hardware_obs=False (privileged height/velocity/contact "
+                    "observations; firmware zeros them)")
+    return gaps
+
+
+def has_surface_dr(opts: dict) -> bool:
+    return (opts.get("friction_range") is not None
+            and opts.get("softness_range") is not None)
+
 
 # ------------------------------------------------------------- attitude math
 def _rot_xyz(roll: float, pitch: float, yaw: float) -> np.ndarray:
@@ -387,14 +481,9 @@ class TarsSim:
                     loads[j] += abs(res[0] * frame[2, 0])
         return loads[0], loads[1]
 
-    def foot_slip(self) -> float:
-        """Mean horizontal speed (m/s) of the foot contact points.
-
-        Zero for a planted or purely rolling contact, positive when the sole
-        is skating along the ground. Used by the walk reward to reject
-        sliding gaits rather than rewarding forward drift at any cost.
-        """
-        slips = []
+    def _foot_contact_metrics(self) -> list[tuple[float, float, float]]:
+        """Per-foot-contact (normal N, horizontal slip m/s, friction ratio)."""
+        out = []
         res = np.zeros(6)
         for i in range(self.data.ncon):
             c = self.data.contact[i]
@@ -405,12 +494,45 @@ class TarsSim:
                     break
             if gid is None:
                 continue
+            mujoco.mj_contactForce(self.model, self.data, i, res)
+            normal = abs(float(res[0]))
+            tang = math.hypot(float(res[1]), float(res[2]))
             mujoco.mj_objectVelocity(self.model, self.data,
                                      mujoco.mjtObj.mjOBJ_GEOM, gid, res, 0)
             rpos = c.pos - self.data.geom_xpos[gid]
             vlin = res[3:6] + np.cross(res[0:3], rpos)
-            slips.append(float(math.hypot(vlin[0], vlin[1])))
-        return float(np.mean(slips)) if slips else 0.0
+            slip = math.hypot(float(vlin[0]), float(vlin[1]))
+            ratio = tang / max(normal, 1e-6)
+            out.append((normal, slip, ratio))
+        return out
+
+    def foot_slip(self) -> float:
+        """Load-weighted mean horizontal speed (m/s) of foot contacts.
+
+        Zero for a planted or purely rolling contact, positive when the sole
+        is skating along the ground. Contact rows with ~zero normal force
+        (a grazing swing foot) carry no weight, so they cannot dilute the
+        slip of the loaded foot. Used by the walk reward/diagnostics to
+        reject sliding gaits rather than rewarding forward drift at any cost.
+        """
+        metrics = self._foot_contact_metrics()
+        total_load = sum(m[0] for m in metrics)
+        if total_load <= 1e-9:
+            return 0.0
+        return float(sum(m[0] * m[1] for m in metrics) / total_load)
+
+    def foot_friction_ratio(self) -> tuple[float, float]:
+        """(load-weighted mean, max) tangential/normal force ratio on feet.
+
+        Near 1.0 means the foot is on the friction cone, about to slide.
+        """
+        metrics = self._foot_contact_metrics()
+        total_load = sum(m[0] for m in metrics)
+        if total_load <= 1e-9:
+            return 0.0, 0.0
+        mean = sum(m[0] * m[2] for m in metrics) / total_load
+        peak = max(m[2] for m in metrics)
+        return float(mean), float(peak)
 
     def servo_load(self) -> float:
         """Peak actuator force as a fraction of its limit (1.0 = saturated)."""
@@ -537,7 +659,7 @@ TURN_V4 = {
 #   0.7 - over feet: the feet are under the COM, the robot can push;
 #   0.9 - standing: what the old single success test measured.
 # Success at a stage means holding the threshold for upright_steps in a row.
-GETUP_STAGES = ((0.5, "reoriented"), (0.7, "over_feet"), (0.9, "standing"))
+GETUP_STAGES = ((0.5, "reoriented"), (0.7, "over_feet"), (0.95, "standing"))
 
 # Get-up reward. Measured in this sim (50 Hz, 400 steps = 8 s):
 #   * A fallen start has |up| <= 0.3 and torso z 0.08-0.12 m; standing is
@@ -630,7 +752,8 @@ class TarsEnv:
                  jitter_scale: float = 1.0,
                  turn_target_deg: float = 90.0, turn_rate: float = 0.8,
                  turn_tol_deg: float = 15.0, wide: bool | None = None,
-                 straight_weight: float = 0.0):
+                 straight_weight: float = 0.0,
+                 hardware_obs: bool = False):
         # wide=None keeps every existing task on the stock joint; getup opts
         # into the +/-166 deg v2 joint so a foot can reach the floor from an
         # inverted pose (the joint range is a limit, not the action scale).
@@ -690,6 +813,12 @@ class TarsEnv:
         self._turn_xy0 = np.zeros(2)
         self.obs_feedback = obs_feedback
         self.obs_features = obs_features
+        # Match tars/firmware/tars_gait/policy_runtime.h layout_observation():
+        # no torso height sensor, no joint-velocity sensor, no root linear
+        # velocity, no foot switches. Training/eval with hardware_obs=True
+        # removes the privileged-state gap instead of discovering it on the
+        # real robot.
+        self.hardware_obs = bool(hardware_obs)
         self._last_action = np.zeros(6)
         self._last_ctrl = np.zeros(6)
         # getup: upright counts as up-axis > 0.9 for this many steps in a row
@@ -803,6 +932,7 @@ class TarsEnv:
         # non-zero and drifts, plus white noise on every channel.
         self.noise_rng = np.random.default_rng(int(r.integers(0, 2**31)))
         self.gyro_bias = self.noise_rng.normal(0, 0.005)
+        p = self.sim.pose()[0]
         if self.task == "turn":
             self._turn_yaw0 = self.sim.yaw()
             self._turn_target = _norm(
@@ -810,7 +940,6 @@ class TarsEnv:
             self._turn_prev_err = _norm(self._turn_target - self._turn_yaw0)
             self._turn_xy0 = np.array([p[0], p[1]])
         elif self.task == "walk":
-            p = self.sim.pose()[0]
             self._walk_y0 = float(p[1])
             self._walk_yaw0 = self.sim.yaw()
         return self.obs()
@@ -891,6 +1020,13 @@ class TarsEnv:
             # no encoders: the policy only knows what it asked for
             base[5:11] = self._last_ctrl
             base[11:20] = 0.0
+        if self.hardware_obs:
+            # Channels the current robot cannot measure (firmware zeros these
+            # exact slots): height error, joint velocities, root velocity,
+            # and foot switches below.
+            base[0] = 0.0
+            base[11:17] = 0.0
+            base[17:20] = 0.0
         if self.task == "getup":
             # no root linear-velocity sensor on the real robot
             base = np.delete(base, [17, 18, 19])
@@ -900,8 +1036,11 @@ class TarsEnv:
         clock = np.array([np.sin(phase), np.cos(phase)])
         parts = [base]
         if self.obs_features == "full" and self.task != "getup":
-            cl, cr = self.sim.contacts()
-            parts.append(np.array([float(cl), float(cr)]))
+            if self.hardware_obs:
+                parts.append(np.array([0.0, 0.0]))
+            else:
+                cl, cr = self.sim.contacts()
+                parts.append(np.array([float(cl), float(cr)]))
         parts.append(clock)
         return np.concatenate(parts).astype(np.float32)
 
@@ -999,9 +1138,12 @@ class TarsEnv:
         if fell:
             reward -= fall_pen     # falling is not a locomotion strategy
         done = fell or self.n_steps >= self.max_steps
+        fr_mean, fr_max = self.sim.foot_friction_ratio()
         info = {"x": float(pos[0]), "z": float(pos[2]), "pitch": float(pitch),
                 "roll": float(self.sim.roll()), "up": float(self.sim.up()),
                 "slip": float(self.sim.foot_slip()),
+                "friction_ratio": float(fr_mean),
+                "friction_ratio_max": float(fr_max),
                 "servo_load": self.sim.servo_load(),
                 "support": bool(cl and cr)}
         return self.obs(pose), float(reward), done, info
@@ -1297,10 +1439,20 @@ def run_policy(policy_path: Path, duration: float = 10.0,
     data = json.loads(Path(policy_path).read_text())
     task = data.get("task", "walk")
 
-    env = TarsEnv(max_steps=int(duration * CTRL_HZ), task=task,
-                  sensor_noise=data.get("sensor_noise", False),
-                  obs_features=data.get("obs_features", "full"),
-                  mass_kg=mass_kg, torque_nm=torque_nm, battery_kg=battery_kg)
+    env_opts = policy_env_options(data)
+    if mass_kg is not None:
+        env_opts["mass_kg"] = mass_kg
+    if torque_nm is not None:
+        env_opts["torque_nm"] = torque_nm
+    if battery_kg is not None:
+        env_opts["battery_kg"] = battery_kg
+    if "obs_features" not in env_opts:
+        env_opts["obs_features"] = "roll" if task == "getup" else "full"
+    # Match the standard benchmark: unrecorded legacy policies are replayed
+    # with sensor noise on rather than silently in a cleaner world.
+    if "sensor_noise" not in env_opts:
+        env_opts["sensor_noise"] = True
+    env = TarsEnv(max_steps=int(duration * CTRL_HZ), task=task, **env_opts)
 
     mlp = None
     if data.get("kind") == "mlp":
@@ -1383,6 +1535,8 @@ def run_policy(policy_path: Path, duration: float = 10.0,
         out["success"] = bool(info.get("success"))
         out["final_up"] = round(float(info.get("up", 0.0)), 3)
         out["time_to_upright_s"] = info.get("time_to_upright")
+    out["surface_dr"] = has_surface_dr(env_opts)
+    out["realism_gaps"] = full_realism_gaps(env_opts)
     return out
 
 

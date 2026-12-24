@@ -24,7 +24,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from benchmark_policy import make_act_fn  # noqa: E402
-from tars_sim import CTRL_HZ, TarsEnv  # noqa: E402
+from tars_sim import (CTRL_HZ, TarsEnv, full_realism_gaps,  # noqa: E402
+                      policy_env_options)
 
 
 def handover(src: TarsEnv, dst: TarsEnv):
@@ -41,16 +42,22 @@ def handover(src: TarsEnv, dst: TarsEnv):
 
 
 def run_chain(getup_path: Path, walk_path: Path, duration: float = 8.0,
-              seed: int = 0, max_getup_s: float = 5.0,
+              seed: int = 0, max_getup_s: float = 8.0,
               mass_kg: float | None = None,
               torque_nm: float | None = None) -> dict:
     """Self-right from a seeded fallen pose, then walk with the walk policy."""
     gdata = json.loads(Path(getup_path).read_text())
     wdata = json.loads(Path(walk_path).read_text())
 
+    gopts = policy_env_options(gdata)
+    if mass_kg is not None:
+        gopts["mass_kg"] = mass_kg
+    if torque_nm is not None:
+        gopts["torque_nm"] = torque_nm
+    if "sensor_noise" not in gopts:
+        gopts["sensor_noise"] = True
     genv = TarsEnv(max_steps=int(max_getup_s * CTRL_HZ), task="getup",
-                   obs_features=gdata.get("obs_features", "roll"),
-                   mass_kg=mass_kg, torque_nm=torque_nm)
+                   **gopts)
     gact = make_act_fn(gdata, genv)
     genv.rng = np.random.default_rng(seed)
     obs = genv.reset()
@@ -72,9 +79,14 @@ def run_chain(getup_path: Path, walk_path: Path, duration: float = 8.0,
         return out
 
     # Same model config (mass/torque), so the two sims share the state layout.
-    wenv = TarsEnv(max_steps=int(duration * CTRL_HZ), task="walk",
-                   obs_features=wdata.get("obs_features", "full"),
-                   mass_kg=mass_kg, torque_nm=torque_nm)
+    wopts = policy_env_options(wdata)
+    if mass_kg is not None:
+        wopts["mass_kg"] = mass_kg
+    if torque_nm is not None:
+        wopts["torque_nm"] = torque_nm
+    if "sensor_noise" not in wopts:
+        wopts["sensor_noise"] = True
+    wenv = TarsEnv(max_steps=int(duration * CTRL_HZ), task="walk", **wopts)
     wenv.reset()                       # initializes standing_z and servo state
     handover(genv, wenv)
 
@@ -105,7 +117,7 @@ def main():
     ap.add_argument("--episodes", type=int, default=5)
     ap.add_argument("--duration", type=float, default=8.0,
                     help="walk seconds after the handover")
-    ap.add_argument("--max-getup", type=float, default=5.0,
+    ap.add_argument("--max-getup", type=float, default=8.0,
                     help="give up (no walk) if not upright within this")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--mass", type=float, default=None)
@@ -113,6 +125,12 @@ def main():
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
+    for p in (args.getup, args.walk):
+        gaps = full_realism_gaps(policy_env_options(
+            json.loads(p.read_text())))
+        if gaps:
+            print(f"WARNING {p.name}: realism gaps: " + "; ".join(gaps),
+                  flush=True)
     rows = []
     for ep in range(args.episodes):
         row = run_chain(args.getup, args.walk, args.duration, args.seed + ep,

@@ -32,12 +32,23 @@ Then flash and use the serial commands:
   same slew limits as the scripted gait: 240 deg/s swing, 40 mm/s lift,
   60 deg/s roll. Roll is driven by the policy, not forced to zero.
 - Supported formats: the linear ARS policy (including phase-binned ones) and
-  tanh MLPs from PPO. Anything else is rejected by the generator.
+  tanh MLPs from PPO. MLP inference applies the exported VecNormalize
+  `obs_mean`/`obs_std` with `clip((x - mean) / (std + 1e-8), -10, 10)` exactly
+  like simulator playback. Anything else is rejected by the generator.
+- Observation layout is task-aware: walk/turn `full` = 24 channels (`roll` 22,
+  `basic` 20); getup omits root linear velocity and foot contacts (`roll`/
+  `full` = 19, `basic` = 17). `gen_policy_header.py` derives this from the JSON
+  (`--obs` overrides) and warns if `hardware_obs` is not recorded true.
+- Train deployment policies with `--hardware-obs`: the firmware zeros height
+  error, joint/root velocities and foot contacts. Host parity (Python vs C++
+  MLP/linear forward + simulator `hardware_obs` layout) is checked by
+  `python tars/firmware/tools/check_policy_runtime.py`.
 - `FALL STOP` still applies while a policy runs: tilt over 30° stops the
   policy and the gait.
-- A policy trained with `--no-feedback` expects commanded joint angles. With
-  encoders fitted the policy sees measured angles instead, so run that kind of
-  policy with `TARS_ENCODERS=0`.
+- A policy trained with commanded feedback (`--obs-feedback commanded` in
+  PPO, or ARS `--no-feedback`) expects commanded joint angles. With encoders
+  fitted the policy sees measured angles instead, so run that kind of policy
+  with `TARS_ENCODERS=0`.
 - Without `policy.h` the sketch still builds; `POLICY` answers `POLICY NONE`.
 
 ## Encoder wiring (optional)
@@ -83,7 +94,8 @@ in `tars/sim/tars_sim.py`:
 ```
 
 `roll/roll_rate` only exist for `obs_features=roll|full`, foot contacts only
-for `full`, and the clock is always last (1 Hz, from the tick counter).
+for `full` on non-getup tasks, getup policies omit the root-velocity block
+entirely, and the clock is always last (1 Hz, from the tick counter).
 
 | Channel | On the robot |
 |---|---|

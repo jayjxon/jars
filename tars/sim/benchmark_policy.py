@@ -22,7 +22,8 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tars_sim import CTRL_HZ, TarsEnv  # noqa: E402
+from tars_sim import (CTRL_HZ, TarsEnv, full_realism_gaps,  # noqa: E402
+                       has_surface_dr, policy_env_options)
 
 
 def make_act_fn(data: dict, env: TarsEnv):
@@ -66,27 +67,42 @@ def make_act_fn(data: dict, env: TarsEnv):
 
 def benchmark(path: Path, episodes: int, duration: float, seed0: int,
               mass_kg=None, torque_nm=None, roll_torque_nm=None,
-              battery_kg=None, noise: bool = True, speed_torque: bool = False,
-              deadband_deg: float = 0.0, backlash_deg: float = 0.0,
-              armature=None, latency_range=None, friction_range=None,
-              softness_range=None) -> dict:
+              battery_kg=None, noise=None, speed_torque=None,
+              deadband_deg=None, backlash_deg=None, armature=None,
+              latency_range=None, friction_range=None, softness_range=None,
+              hardware_obs=None, noise_scale=None, torque_range=None,
+              jitter_scale=None) -> dict:
+    """Benchmark one policy in its recorded environment (unless overridden).
+
+    ``None`` means "use the policy JSON's env_options".  Nothing defaults to
+    the easier ideal-servo/full-torque world just because a CLI flag was
+    forgotten; the benchmark also reports any full-realism gap explicitly.
+    Sensor noise is the one legacy fallback: old policies did not record it,
+    and the standard benchmark has always been noisy.
+    """
     data = json.loads(Path(path).read_text())
     task = data.get("task", "walk")
-    env = TarsEnv(max_steps=int(duration * CTRL_HZ), task=task,
-                  sensor_noise=noise,
-                  obs_features=data.get("obs_features", "full"),
-                  mass_kg=mass_kg, torque_nm=torque_nm,
-                  roll_torque_nm=roll_torque_nm, battery_kg=battery_kg,
-                  speed_torque=speed_torque, deadband_deg=deadband_deg,
-                  backlash_deg=backlash_deg, armature=armature,
-                  latency_range=latency_range,
-                  friction_range=friction_range,
-                  softness_range=softness_range)
+    opts = policy_env_options(data, {
+        "mass_kg": mass_kg, "torque_nm": torque_nm,
+        "roll_torque_nm": roll_torque_nm, "battery_kg": battery_kg,
+        "speed_torque": speed_torque, "deadband_deg": deadband_deg,
+        "backlash_deg": backlash_deg, "armature": armature,
+        "latency_range": latency_range, "friction_range": friction_range,
+        "softness_range": softness_range, "hardware_obs": hardware_obs,
+        "noise_scale": noise_scale, "torque_range": torque_range,
+        "jitter_scale": jitter_scale,
+    })
+    if noise is not None:
+        opts["sensor_noise"] = bool(noise)
+    elif "sensor_noise" not in opts:
+        opts["sensor_noise"] = True
+    env = TarsEnv(max_steps=int(round(duration * CTRL_HZ)), task=task, **opts)
     act = make_act_fn(data, env)
 
     dists, speeds, survived, loads = [], [], [], []
     laterals, yaws, straights = [], [], []
     slips, pitch_abs, roll_abs, zerr, torque_sq = [], [], [], [], []
+    fr_mean, fr_max, slip_over = [], [], []
     limits = np.maximum(np.abs(env.sim.model.actuator_forcerange[:, 0]), 1e-6)
     for ep in range(episodes):
         env.rng = np.random.default_rng(seed0 + ep)
@@ -98,6 +114,7 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
         path_len = 0.0
         over70 = 0.0
         ep_slips, ep_pitch, ep_roll, ep_zerr, ep_tsq = [], [], [], [], []
+        ep_fr_mean, ep_fr_max = [], []
         steps = 0
         done = False
         while not done and steps < env.max_steps:
@@ -112,6 +129,9 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
             ep_pitch.append(abs(pitch_step))
             ep_roll.append(abs(env.sim.roll()))
             ep_zerr.append(abs(pos_step[2] - env.sim.standing_z))
+            fm, fx = env.sim.foot_friction_ratio()
+            ep_fr_mean.append(fm)
+            ep_fr_max.append(fx)
             tr = np.abs(env.sim.data.actuator_force) / limits
             ep_tsq.append(float(np.sum(np.minimum(tr, 1.0) ** 2)))
         pos = env.sim.pose()[0]
@@ -125,10 +145,14 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
         survived.append(not env.sim.fallen())
         loads.append(over70 / max(steps, 1))
         slips.append(float(np.mean(ep_slips)) if ep_slips else 0.0)
+        slip_over.append(float(np.mean(np.asarray(ep_slips) > 0.05))
+                          if ep_slips else 0.0)
         pitch_abs.append(float(np.mean(ep_pitch)) if ep_pitch else 0.0)
         roll_abs.append(float(np.mean(ep_roll)) if ep_roll else 0.0)
         zerr.append(float(np.mean(ep_zerr)) if ep_zerr else 0.0)
         torque_sq.append(float(np.mean(ep_tsq)) if ep_tsq else 0.0)
+        fr_mean.append(float(np.mean(ep_fr_mean)) if ep_fr_mean else 0.0)
+        fr_max.append(float(np.max(ep_fr_max)) if ep_fr_max else 0.0)
 
     d = np.array(dists)
     return {"policy": Path(path).name, "episodes": episodes,
@@ -143,17 +167,22 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
             "straightness_mean": float(np.mean(straights)),
             "servo_over70_pct": 100.0 * float(np.mean(loads)),
             "slip_mean_m_s": float(np.mean(slips)),
+            "slip_over_05_frac": float(np.mean(slip_over)),
+            "friction_ratio_mean": float(np.mean(fr_mean)),
+            "friction_ratio_max": float(np.max(fr_max)),
             "pitch_abs_mean_deg": float(np.degrees(np.mean(pitch_abs))),
             "roll_abs_mean_deg": float(np.degrees(np.mean(roll_abs))),
             "height_err_mean_mm": 1000.0 * float(np.mean(zerr)),
-            "torque_sq_mean": float(np.mean(torque_sq))}
+            "torque_sq_mean": float(np.mean(torque_sq)),
+            "surface_dr": has_surface_dr(opts),
+            "realism_gaps": full_realism_gaps(opts)}
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("policies", nargs="+", type=Path)
-    ap.add_argument("--episodes", type=int, default=20)
+    ap.add_argument("--episodes", type=int, default=100)
     ap.add_argument("--duration", type=float, default=8.0)
     ap.add_argument("--seed", type=int, default=1000)
     ap.add_argument("--mass", type=float, default=None)
@@ -161,39 +190,59 @@ def main():
                     help="override only the battery pack mass in kg")
     ap.add_argument("--torque", type=float, default=None)
     ap.add_argument("--roll-torque", type=float, default=None)
-    ap.add_argument("--no-noise", action="store_true",
-                    help="keep randomized starts but no sensor noise")
-    ap.add_argument("--speed-torque", action="store_true",
-                    help="MG996R speed-torque envelope instead of full torque")
-    ap.add_argument("--deadband", type=float, default=0.0, metavar="DEG",
-                    help="servo deadband in degrees")
-    ap.add_argument("--backlash", type=float, default=0.0, metavar="DEG",
-                    help="gear backlash in degrees")
+    ap.add_argument("--noise", action=argparse.BooleanOptionalAction,
+                    default=None,
+                    help="override stored sensor noise (default: policy env_options)")
+    ap.add_argument("--speed-torque", action=argparse.BooleanOptionalAction,
+                    default=None,
+                    help="override stored MG996R speed-torque envelope")
+    ap.add_argument("--deadband", type=float, default=None, metavar="DEG",
+                    help="override stored servo deadband in degrees")
+    ap.add_argument("--backlash", type=float, default=None, metavar="DEG",
+                    help="override stored gear backlash in degrees")
     ap.add_argument("--armature", type=float, default=None, metavar="KG_M2",
-                    help="joint armature (reflected rotor inertia)")
+                    help="override stored joint armature (reflected inertia)")
     ap.add_argument("--latency-range", type=int, nargs=2, default=None,
                     metavar=("MIN", "MAX"),
-                    help="per-episode control latency range in control steps")
+                    help="override stored per-episode control latency steps")
     ap.add_argument("--friction-range", type=float, nargs=2, default=None,
                     metavar=("MIN", "MAX"))
     ap.add_argument("--softness-range", type=float, nargs=2, default=None,
                     metavar=("MIN", "MAX"))
+    ap.add_argument("--hardware-obs", action=argparse.BooleanOptionalAction,
+                    default=None,
+                    help="override stored hardware observation masking; "
+                         "--hardware-obs checks the sim-to-real zeroed-channel gap")
+    ap.add_argument("--noise-scale", type=float, default=None)
+    ap.add_argument("--torque-range", type=float, nargs=2, default=None,
+                    metavar=("MIN", "MAX"))
+    ap.add_argument("--jitter-scale", type=float, default=None)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
     rows = []
+    if args.episodes < 100:
+        print(f"WARNING: --episodes {args.episodes} < 100 is noisy; decisions "
+              "require >=100 episodes", flush=True)
     for p in args.policies:
         row = benchmark(p, args.episodes, args.duration, args.seed,
                         mass_kg=args.mass, torque_nm=args.torque,
                         roll_torque_nm=args.roll_torque,
-                        battery_kg=args.battery, noise=not args.no_noise,
+                        battery_kg=args.battery, noise=args.noise,
                         speed_torque=args.speed_torque,
                         deadband_deg=args.deadband,
                         backlash_deg=args.backlash, armature=args.armature,
                         latency_range=tuple(args.latency_range) if args.latency_range else None,
                         friction_range=tuple(args.friction_range) if args.friction_range else None,
-                        softness_range=tuple(args.softness_range) if args.softness_range else None)
+                        softness_range=tuple(args.softness_range) if args.softness_range else None,
+                        hardware_obs=args.hardware_obs,
+                        noise_scale=args.noise_scale,
+                        torque_range=tuple(args.torque_range) if args.torque_range else None,
+                        jitter_scale=args.jitter_scale)
         rows.append(row)
+        if row["realism_gaps"]:
+            print(f"WARNING {row['policy']}: full-realism gaps: "
+                  + "; ".join(row["realism_gaps"]), flush=True)
         print(f"{row['policy']:34s} survive {row['survival_pct']:5.1f}%  "
               f"dist {row['dist_mean']:+.3f} ± {row['dist_std']:.3f} m  "
               f"[min {row['dist_min']:+.3f}, max {row['dist_max']:+.3f}]  "
@@ -202,9 +251,15 @@ def main():
               f"|yaw| {row['yaw_end_abs_mean_deg']:.1f}°  "
               f"straight {row['straightness_mean']:.3f}  "
               f"over70 {row['servo_over70_pct']:.0f}%  "
-              f"slip {row['slip_mean_m_s']:.3f} m/s  "
+              f"slip {row['slip_mean_m_s']:.3f} m/s "
+              f"({100 * row['slip_over_05_frac']:.0f}% >5cm/s)  "
+              f"fr {row['friction_ratio_mean']:.2f}/{row['friction_ratio_max']:.2f}  "
               f"|pitch| {row['pitch_abs_mean_deg']:.1f}°  "
-              f"torque2 {row['torque_sq_mean']:.2f}", flush=True)
+              f"|roll| {row['roll_abs_mean_deg']:.1f}°  "
+              f"torque2 {row['torque_sq_mean']:.2f}  "
+              f"dr={'yes' if row['surface_dr'] else 'no'}  "
+              f"realism={'full' if not row['realism_gaps'] else 'GAPS'}",
+              flush=True)
     if args.json:
         print(json.dumps(rows, indent=2))
 

@@ -30,7 +30,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DEFAULT_OUT = HERE.parent / "tars_gait" / "policy.h"
 
-# obs_features -> (has roll channels, has foot contacts)
+# obs_features -> (has roll channels, has foot contacts).  A getup policy
+# also drops the 3 root linear-velocity slots in TarsEnv.obs(), because the
+# robot has no root-velocity sensor and the getup task trains without them.
 FEATURES = {"basic": (False, False), "roll": (True, False), "full": (True, True)}
 JOINTS = 6
 
@@ -52,24 +54,45 @@ def c_array(ctype: str, name: str, values, per_line: int = 8) -> str:
             + "\n".join(lines) + "\n};\n")
 
 
-def check_obs(obs_dim: int, obs_name: str) -> tuple[bool, bool]:
+def policy_task(data: dict) -> str:
+    return str(data.get("task") or "walk")
+
+
+def policy_obs_name(data: dict, override: str | None = None) -> str:
+    if override:
+        return override
+    env = data.get("env_options") or {}
+    chosen = data.get("obs_features") or env.get("obs_features")
+    if chosen:
+        return str(chosen)
+    # Keep the legacy distinction used by the simulator: old getup policies
+    # trained on the roll layout; everything else defaulted to full.
+    return "roll" if policy_task(data) == "getup" else "full"
+
+
+def check_obs(obs_dim: int, obs_name: str, task: str) -> tuple[bool, bool, bool]:
     has_roll, has_contact = FEATURES[obs_name]
-    expected = 20 + 2 * has_roll + 2 * has_contact
+    has_contact = has_contact and task != "getup"
+    has_root_vel = task != "getup"
+    # 17 = height error + pitch pair + 6 joint pos + 6 joint vel + clock pair
+    expected = 17 + 2 * has_roll + 3 * has_root_vel + 2 * has_contact
     if obs_dim != expected:
         raise SystemExit(
-            f"policy observation is {obs_dim} wide but obs_features="
-            f"{obs_name!r} gives {expected}. Pass --obs basic|roll|full to "
-            f"match how the policy was trained.")
-    return has_roll, has_contact
+            f"policy observation is {obs_dim} wide but task={task!r} with "
+            f"obs_features={obs_name!r} gives {expected}. Pass "
+            f"--obs basic|roll|full to match how the policy was trained.")
+    return has_roll, has_contact, has_root_vel
 
 
-def layout_block(has_roll: bool, has_contact: bool) -> str:
+def layout_block(has_roll: bool, has_contact: bool, has_root_vel: bool) -> str:
     return (
         f"constexpr bool POLICY_HAS_ROLL = {'true' if has_roll else 'false'};\n"
-        f"constexpr bool POLICY_HAS_CONTACT = {'true' if has_contact else 'false'};\n")
+        f"constexpr bool POLICY_HAS_CONTACT = {'true' if has_contact else 'false'};\n"
+        f"constexpr bool POLICY_HAS_ROOT_VEL = "
+        f"{'true' if has_root_vel else 'false'};\n")
 
 
-def linear_header(data: dict, obs_name: str) -> str:
+def linear_header(data: dict, obs_name: str, task: str) -> str:
     A = data["A"]
     mean, std = data["mean"], data["std"]
     bins = max(1, int(data.get("policy_bins", 1)))
@@ -83,7 +106,7 @@ def linear_header(data: dict, obs_name: str) -> str:
             raise SystemExit("A has ragged rows")
     if len(mean) != cols or len(std) != cols:
         raise SystemExit(f"mean/std are {len(mean)}/{len(std)}, A expects {cols}")
-    has_roll, has_contact = check_obs(cols, obs_name)
+    has_roll, has_contact, has_root_vel = check_obs(cols, obs_name, task)
     flat = [A[b * JOINTS + k][j] for b in range(bins) for k in range(JOINTS)
             for j in range(cols)]
     return (
@@ -91,7 +114,7 @@ def linear_header(data: dict, obs_name: str) -> str:
         f"constexpr int POLICY_OBS = {cols};\n"
         f"constexpr int POLICY_ACT = {JOINTS};\n"
         f"constexpr int POLICY_BINS = {bins};\n"
-        + layout_block(has_roll, has_contact)
+        + layout_block(has_roll, has_contact, has_root_vel)
         + "#define POLICY_IS_MLP 0\n\n"
         "// action = clip(A[bin] * (obs - mean) / std, -1, 1)\n"
         + c_array("float", "POLICY_MEAN", mean) + "\n"
@@ -100,7 +123,7 @@ def linear_header(data: dict, obs_name: str) -> str:
     )
 
 
-def mlp_header(data: dict, obs_name: str) -> str:
+def mlp_header(data: dict, obs_name: str, task: str) -> str:
     if data.get("activation", "tanh") != "tanh":
         raise SystemExit("only tanh MLP policies are supported")
     layers = data["layers"]
@@ -125,20 +148,41 @@ def mlp_header(data: dict, obs_name: str) -> str:
     if sizes[-1] != JOINTS:
         raise SystemExit(
             f"MLP outputs {sizes[-1]} actions; this firmware drives {JOINTS} joints")
-    has_roll, has_contact = check_obs(in_dim, obs_name)
+    has_roll, has_contact, has_root_vel = check_obs(in_dim, obs_name, task)
+    mean = data.get("obs_mean")
+    std = data.get("obs_std")
+    if (mean is None) != (std is None):
+        raise SystemExit("MLP policy has only one of obs_mean / obs_std")
+    use_norm = mean is not None
+    if use_norm:
+        if len(mean) != in_dim or len(std) != in_dim:
+            raise SystemExit(
+                f"obs_mean/obs_std are {len(mean)}/{len(std)} wide, "
+                f"MLP expects {in_dim}")
+        if any(float(v) <= 0.0 for v in std):
+            raise SystemExit("obs_std contains a non-positive value")
+        mean_v, std_v = mean, std
+    else:
+        mean_v = [0.0] * in_dim
+        std_v = [1.0] * in_dim
     size_lines = ", ".join(str(s) for s in sizes)
     return (
         "#pragma once\n"
         f"constexpr int POLICY_OBS = {in_dim};\n"
         f"constexpr int POLICY_ACT = {JOINTS};\n"
         f"constexpr int POLICY_BINS = 1;\n"
-        + layout_block(has_roll, has_contact)
+        + layout_block(has_roll, has_contact, has_root_vel)
         + "#define POLICY_IS_MLP 1\n"
+        f"constexpr bool POLICY_MLP_USE_NORM = "
+        f"{'true' if use_norm else 'false'};\n"
         f"constexpr int POLICY_MLP_LAYERS = {len(layers)};\n"
         f"constexpr int POLICY_MLP_SIZES[POLICY_MLP_LAYERS + 1] = {{{size_lines}}};\n"
         f"constexpr int POLICY_MAX_NODES = {max(sizes)};\n\n"
-        "// x = tanh(W x + b) per layer, last layer linear, then clip to [-1, 1]\n"
-        + c_array("float", "POLICY_MLP_W", weights)
+        "// x = clip((obs - mean) / (std + 1e-8), -10, 10) when USE_NORM;\n"
+        "// then tanh(W x + b) per layer, last layer linear, clip to [-1, 1]\n"
+        + c_array("float", "POLICY_MLP_MEAN", mean_v)
+        + "\n" + c_array("float", "POLICY_MLP_STD", std_v)
+        + "\n" + c_array("float", "POLICY_MLP_W", weights)
         + "\n" + c_array("float", "POLICY_MLP_B", biases)
     )
 
@@ -155,16 +199,25 @@ def main() -> None:
     args = ap.parse_args()
 
     data = json.loads(args.policy.read_text())
-    obs_name = args.obs or data.get("obs_features") or "full"
+    task = policy_task(data)
+    obs_name = policy_obs_name(data, args.obs)
     if obs_name not in FEATURES:
         raise SystemExit(f"unknown obs_features {obs_name!r} in {args.policy}")
+    env = data.get("env_options") or {}
+    hw_obs = data.get("hardware_obs", env.get("hardware_obs"))
+    warning = ""
+    if not hw_obs:
+        warning = ("// WARNING: policy was not recorded as trained with "
+                   "--hardware-obs; the robot still zeros unmeasured channels,\n"
+                   "// so deployment observations will differ from training.\n")
 
     kind = "mlp" if data.get("kind") == "mlp" else "linear"
-    body = mlp_header(data, obs_name) if kind == "mlp" else linear_header(data, obs_name)
+    body = (mlp_header(data, obs_name, task) if kind == "mlp"
+            else linear_header(data, obs_name, task))
     header = (
         "// Auto-generated by tars/firmware/tools/gen_policy_header.py - do not edit.\n"
-        f"// Source: {args.policy.name}  (kind={kind}, obs={obs_name})\n"
-        + body
+        f"// Source: {args.policy.name}  (kind={kind}, task={task}, obs={obs_name})\n"
+        + warning + body
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(header)

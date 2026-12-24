@@ -213,6 +213,10 @@ def main():
                     help="also export a C header for the firmware")
     args = ap.parse_args()
 
+    print("WARNING: train_policy.py (ARS) has no full-realism servo/DR/"
+          "hardware-obs flags; its policies are ablations and will report "
+          "realism gaps. Use ppo_train.py --hardware-obs ... for deployment "
+          "policies.", flush=True)
     rng = np.random.default_rng(args.seed)
     steps = int(args.seconds * CTRL_HZ)
     env = TarsEnv(max_steps=steps, task=args.task,

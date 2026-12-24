@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tars_sim import CTRL_HZ, TarsEnv  # noqa: E402
+from tars_sim import CTRL_HZ, TarsEnv, full_realism_gaps  # noqa: E402
 
 
 def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
@@ -31,7 +31,9 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
              jitter_scale=1.0, speed_torque=False, deadband_deg=0.0,
              backlash_deg=0.0, armature=None, roll_torque_nm=None,
              mass_kg=None, battery_kg=None, fallen_max_up=0.3,
-             reward_preset="v1", straight_weight=0.0):
+             reward_preset="v1", straight_weight=0.0,
+             obs_features="full", obs_feedback="measured",
+             hardware_obs=False):
     import gymnasium as gym
     from gymnasium import spaces
 
@@ -54,7 +56,10 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
                                mass_kg=mass_kg, battery_kg=battery_kg,
                                fallen_max_up=fallen_max_up,
                                reward_preset=reward_preset,
-                               straight_weight=straight_weight)
+                               straight_weight=straight_weight,
+                               obs_features=obs_features,
+                               obs_feedback=obs_feedback,
+                               hardware_obs=hardware_obs)
             self.observation_space = spaces.Box(
                 -np.inf, np.inf, (self.env.obs_dim,), np.float32)
             self.action_space = spaces.Box(
@@ -91,93 +96,128 @@ def policy_kwargs(g_sde: bool, net_arch: tuple[int, int]) -> dict:
 
 
 def evaluate(model, vec_norm=None, torque_nm=None, seconds=8.0,
-             task="walk", randomize=False, seed=None, **env_kwargs) -> dict:
-    """Deterministic run: distance, survival, torque margin and jank.
+             task="walk", randomize=False, seed=None, episodes=1,
+             **env_kwargs) -> dict:
+    """Deterministic replay of a policy over one or more episodes.
 
     Every TarsEnv option (sensor_noise, latency_range, noise_scale,
     torque_range, jitter_scale, speed_torque, deadband_deg, backlash_deg,
-    armature, roll_torque_nm, mass_kg, battery_kg) is accepted as a keyword
-    argument and applied to the eval env, exactly like make_gym does for
-    training: evaluating a policy on a different model than it trained on
-    measures nothing. ``randomize``/``seed`` control the initial-state jitter
-    (training resets with randomize=True).
-
-    For task="getup" the reset samples a fallen pose, so this reports the
-    up-axis progress and whether the policy reached upright in time.
+    armature, roll_torque_nm, mass_kg, battery_kg, friction_range,
+    softness_range, obs_features, obs_feedback, hardware_obs, ...) is passed
+    through, so post-training eval uses the exact training environment.
+    The summary reports means over ``episodes`` and survival/success as %.
     """
     env = TarsEnv(max_steps=int(seconds * CTRL_HZ), task=task,
                   torque_nm=torque_nm, **env_kwargs)
-    if seed is not None:
-        env.rng = np.random.default_rng(seed)
-    obs = env.reset(randomize=randomize)
-    x0 = env.sim.pose()[0][0]
-    y0 = env.sim.pose()[0][1]
-    yaw0 = env.sim.yaw()
-    loads, pitches, jerks = [], [], []
-    slips, rolls, zerrs, torque_sq = [], [], [], []
     limits = np.maximum(np.abs(env.sim.model.actuator_forcerange[:, 0]), 1e-6)
-    info: dict = {}
-    prev = np.zeros(env.act_dim)
-    for _ in range(int(seconds * CTRL_HZ)):
-        if vec_norm is not None:
-            # Use the loaded statistics (mean/var, epsilon and clip_obs) rather
-            # than re-deriving them with hardcoded constants.
-            x = vec_norm.normalize_obs(obs)
+    raw = []
+    for ep in range(max(1, int(episodes))):
+        if seed is not None:
+            env.rng = np.random.default_rng(seed + ep)
+        obs = env.reset(randomize=randomize)
+        x0 = env.sim.pose()[0][0]
+        y0 = env.sim.pose()[0][1]
+        yaw0 = env.sim.yaw()
+        loads, pitches, jerks = [], [], []
+        slips, rolls, zerrs, torque_sq = [], [], [], []
+        fr_mean, fr_max = [], []
+        info: dict = {}
+        prev = np.zeros(env.act_dim)
+        for _ in range(int(seconds * CTRL_HZ)):
+            if vec_norm is not None:
+                # Use the loaded statistics (mean/var, epsilon and clip_obs)
+                # rather than re-deriving them with hardcoded constants.
+                x = vec_norm.normalize_obs(obs)
+            else:
+                x = obs
+            action, _ = model.predict(x, deterministic=True)
+            action = np.asarray(action)
+            jerks.append(float(np.abs(action - prev).sum()))
+            prev = action
+            obs, _, done, info = env.step(action)
+            pos_step, pitch_step = env.sim.pose()
+            loads.append(env.sim.servo_load())
+            pitches.append(pitch_step)
+            slips.append(env.sim.foot_slip())
+            rolls.append(env.sim.roll())
+            zerrs.append(pos_step[2] - env.sim.standing_z)
+            fm, fx = env.sim.foot_friction_ratio()
+            fr_mean.append(fm)
+            fr_max.append(fx)
+            tr = np.abs(env.sim.data.actuator_force) / limits
+            torque_sq.append(float(np.sum(np.minimum(tr, 1.0) ** 2)))
+            if done:
+                break
+        pos, _ = env.sim.pose()
+        loads = np.asarray(loads)
+        pitches = np.asarray(pitches)
+        slips = np.asarray(slips)
+        rolls = np.asarray(rolls)
+        zerrs = np.asarray(zerrs)
+        torque_sq = np.asarray(torque_sq)
+        ep_out = {
+            "distance_m": float(pos[0] - x0),
+            "survived": bool(not env.sim.fallen()),
+            "max_servo_load": float(loads.max()) if loads.size else 0.0,
+            "pct_over_70_load": float((loads > 0.7).mean() * 100) if loads.size else 0.0,
+            "action_jerk": float(np.mean(jerks)) if jerks else 0.0,
+            "pitch_std_deg": float(np.degrees(pitches.std())) if pitches.size else 0.0,
+            "pitch_abs_mean_deg": float(np.degrees(np.abs(pitches).mean())) if pitches.size else 0.0,
+            "roll_abs_mean_deg": float(np.degrees(np.abs(rolls).mean())) if rolls.size else 0.0,
+            "height_err_mean_mm": float(1000 * np.abs(zerrs).mean()) if zerrs.size else 0.0,
+            "slip_mean_m_s": float(slips.mean()) if slips.size else 0.0,
+            "slip_over_05_frac": float((slips > 0.05).mean()) if slips.size else 0.0,
+            "friction_ratio_mean": float(np.mean(fr_mean)) if fr_mean else 0.0,
+            "friction_ratio_max": float(np.max(fr_max)) if fr_max else 0.0,
+            "torque_sq_mean": float(torque_sq.mean()) if torque_sq.size else 0.0,
+            "end_up": float(env.sim.up()),
+            "end_z_err_mm": float(1000 * abs(pos[2] - env.sim.standing_z)),
+        }
+        if task == "getup":
+            ep_out.update({
+                "success": bool(info.get("success")),
+                "final_up": float(info.get("up", 0.0)),
+                "final_z_m": float(pos[2]),
+                "final_standing_ok": bool(info.get("standing_ok", False)),
+                "max_z_m": float(info.get("max_z", pos[2])),
+                "time_to_upright_s": info.get("time_to_upright"),
+            })
+        if task == "turn":
+            dyaw = math.atan2(math.sin(env.sim.yaw() - yaw0),
+                              math.cos(env.sim.yaw() - yaw0))
+            ep_out["yaw_deg"] = float(math.degrees(dyaw))
+            ep_out["success"] = bool(info.get("success"))
+        if task == "walk":
+            dyaw = math.atan2(math.sin(env.sim.yaw() - yaw0),
+                              math.cos(env.sim.yaw() - yaw0))
+            ep_out["lateral_m"] = float(pos[1] - y0)
+            ep_out["yaw_end_deg"] = float(math.degrees(dyaw))
+        raw.append(ep_out)
+
+    out: dict = {"episodes": len(raw), "task": task}
+    keys = [k for k in raw[0] if k not in ("time_to_upright_s",)]
+    for k in keys:
+        vals = [r[k] for r in raw]
+        if isinstance(vals[0], bool):
+            pct = 100.0 * float(np.mean([float(v) for v in vals]))
+            name = {"survived": "survival_pct",
+                    "success": "success_pct",
+                    "final_standing_ok": "final_standing_pct"}.get(k, k + "_pct")
+            out[name] = round(pct, 1)
+        elif k in ("time_to_upright_s",):
+            continue
         else:
-            x = obs
-        action, _ = model.predict(x, deterministic=True)
-        action = np.asarray(action)
-        jerks.append(float(np.abs(action - prev).sum()))
-        prev = action
-        obs, _, done, info = env.step(action)
-        pos_step, pitch_step = env.sim.pose()
-        loads.append(env.sim.servo_load())
-        pitches.append(pitch_step)
-        slips.append(env.sim.foot_slip())
-        rolls.append(env.sim.roll())
-        zerrs.append(pos_step[2] - env.sim.standing_z)
-        tr = np.abs(env.sim.data.actuator_force) / limits
-        torque_sq.append(float(np.sum(np.minimum(tr, 1.0) ** 2)))
-        if done:
-            break
-    pos, _ = env.sim.pose()
-    loads = np.asarray(loads)
-    pitches = np.asarray(pitches)
-    slips = np.asarray(slips)
-    rolls = np.asarray(rolls)
-    zerrs = np.asarray(zerrs)
-    torque_sq = np.asarray(torque_sq)
-    out = {
-        "distance_m": round(float(pos[0] - x0), 3),
-        "survived": bool(not env.sim.fallen()),
-        "max_servo_load": round(float(loads.max()), 2),
-        "pct_over_70_load": round(float((loads > 0.7).mean() * 100), 1),
-        "action_jerk": round(float(np.mean(jerks)), 3),
-        "pitch_std_deg": round(float(np.degrees(pitches.std())), 1),
-        "pitch_abs_mean_deg": round(float(np.degrees(np.abs(pitches).mean())), 1),
-        "roll_abs_mean_deg": round(float(np.degrees(np.abs(rolls).mean())), 1),
-        "height_err_mean_mm": round(float(1000 * np.abs(zerrs).mean()), 1),
-        "slip_mean_m_s": round(float(slips.mean()), 3),
-        "slip_over_05_frac": round(float((slips > 0.05).mean()), 3),
-        "torque_sq_mean": round(float(torque_sq.mean()), 3),
-    }
-    if task == "getup":
-        out["success"] = bool(info.get("success"))
-        out["final_up"] = round(float(info.get("up", 0.0)), 3)
-        out["final_z_m"] = round(float(pos[2]), 3)
-        out["final_standing_ok"] = bool(info.get("standing_ok", False))
-        out["max_z_m"] = round(float(info.get("max_z", pos[2])), 3)
-        out["time_to_upright_s"] = info.get("time_to_upright")
-    if task == "turn":
-        dyaw = math.atan2(math.sin(env.sim.yaw() - yaw0),
-                          math.cos(env.sim.yaw() - yaw0))
-        out["yaw_deg"] = round(math.degrees(dyaw), 1)
-        out["success"] = bool(info.get("success"))
-    if task == "walk":
-        dyaw = math.atan2(math.sin(env.sim.yaw() - yaw0),
-                          math.cos(env.sim.yaw() - yaw0))
-        out["lateral_m"] = round(float(pos[1] - y0), 3)
-        out["yaw_end_deg"] = round(math.degrees(dyaw), 1)
+            arr = np.asarray(vals, dtype=float)
+            out[k] = round(float(arr.mean()), 3)
+            if k in ("distance_m",):
+                out["distance_std"] = round(float(arr.std()), 3)
+                out["distance_min"] = round(float(arr.min()), 3)
+                out["distance_max"] = round(float(arr.max()), 3)
+    if "time_to_upright_s" in raw[0]:
+        ts = [r["time_to_upright_s"] for r in raw
+              if r.get("time_to_upright_s") is not None]
+        out["time_to_upright_s"] = (round(float(np.mean(ts)), 2)
+                                    if ts else None)
     return out
 
 
@@ -225,6 +265,36 @@ def latest_checkpoint(save_dir: Path) -> Path | None:
     return max(ckpts, key=lambda p: int(p.stem.split("_")[1]))
 
 
+def checkpoint_config_path(ckpt: Path) -> Path:
+    return ckpt.with_suffix(".config.json")
+
+
+def _jsonable_opts(opts: dict) -> dict:
+    """Stable checkpoint representation of env options (drop None, tuples)."""
+    out = {}
+    for k in sorted(opts):
+        v = opts[k]
+        if v is None:
+            continue
+        out[k] = list(v) if isinstance(v, tuple) else v
+    return out
+
+
+def config_diff(saved: dict, current: dict) -> list[str]:
+    """Human-readable differences between saved and requested run config."""
+    diffs = []
+    if saved.get("task") != current.get("task"):
+        diffs.append(f"task: {saved.get('task')!r} -> {current.get('task')!r}")
+    if saved.get("seconds") != current.get("seconds"):
+        diffs.append(f"seconds: {saved.get('seconds')!r} -> {current.get('seconds')!r}")
+    se = saved.get("env_options") or {}
+    ce = current.get("env_options") or {}
+    for k in sorted(set(se) | set(ce)):
+        if se.get(k) != ce.get(k):
+            diffs.append(f"{k}: {se.get(k)!r} -> {ce.get(k)!r}")
+    return diffs
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -252,6 +322,21 @@ def main():
                          "near-upright poses) to END over the first "
                          "ANNEAL_FRAC of --timesteps, e.g. 0.8 0.3 0.4")
     ap.add_argument("--sensor-noise", action="store_true")
+    ap.add_argument("--obs-features", choices=["basic", "roll", "full"],
+                    default="full",
+                    help="observation set (full adds foot contacts; use "
+                         "--hardware-obs to zero channels the robot lacks)")
+    ap.add_argument("--obs-feedback", choices=["measured", "commanded"],
+                    default="measured",
+                    help="measured = joint positions from encoders; "
+                         "commanded = policy only sees what it asked for")
+    ap.add_argument("--hardware-obs", action="store_true",
+                    help="zero channels absent on the real robot exactly as "
+                         "firmware does (height error, joint/root velocities, "
+                         "foot contacts); train/eval with this for deployment")
+    ap.add_argument("--eval-episodes", type=int, default=20,
+                    help="post-training eval episodes (not the benchmark; "
+                         "use >=100 episode benchmarks for decisions)")
     ap.add_argument("--latency-range", type=int, nargs=2, default=None,
                     metavar=("MIN", "MAX"),
                     help="per-episode control latency range in control steps "
@@ -300,6 +385,13 @@ def main():
     ap.add_argument("--resume", action="store_true",
                     help="continue from the latest checkpoint under "
                          "policies/checkpoints/<out-name>/ (model + vecnorm)")
+    ap.add_argument("--allow-unrealistic", action="store_true",
+                    help="permit training outside the full-realism envelope "
+                         "(ablation only; the default refuses so ideal-servo/"
+                         "no-latency artifacts cannot be trained by accident)")
+    ap.add_argument("--allow-config-change", action="store_true",
+                    help="permit --resume with different env options than "
+                         "the checkpoint's recorded config (dangerous)")
     ap.add_argument("--checkpoint-every", type=int, default=50_000,
                     help="save a checkpoint every N environment steps")
     ap.add_argument("--target-kl", type=float, default=None,
@@ -330,11 +422,13 @@ def main():
         essential for a resumed policy to behave like the original one.
         """
 
-        def __init__(self, save_dir: Path, vec_norm, every: int = 50_000):
+        def __init__(self, save_dir: Path, vec_norm, every: int = 50_000,
+                     config: dict | None = None):
             super().__init__()
             self.save_dir = save_dir
             self.vec_norm = vec_norm
             self.every = every
+            self.config = config
             self.next_save = 0
 
         def _on_training_start(self) -> None:
@@ -347,6 +441,9 @@ def main():
                 path = self.save_dir / f"ckpt_{self.num_timesteps:08d}"
                 self.model.save(str(path))
                 self.vec_norm.save(str(path) + ".vecnorm.pkl")
+                if self.config is not None:
+                    checkpoint_config_path(path).write_text(
+                        json.dumps(self.config, indent=2))
                 print(f"checkpoint {path}.zip", flush=True)
                 self.next_save += self.every
             return True
@@ -381,6 +478,9 @@ def main():
                     sensor_noise=args.sensor_noise,
                     reward_preset=args.reward,
                     straight_weight=args.straight_weight,
+                    obs_features=args.obs_features,
+                    obs_feedback=args.obs_feedback,
+                    hardware_obs=args.hardware_obs,
                     latency_range=args.latency_range,
                     noise_scale=args.noise_scale,
                     torque_range=args.torque_range,
@@ -399,7 +499,28 @@ def main():
     if args.getup_curriculum and args.task != "getup":
         print("--getup-curriculum only applies to --task getup; ignored",
               flush=True)
+    gaps = full_realism_gaps(env_opts)
+    if gaps and not args.allow_unrealistic:
+        print("REFUSING to train outside full realism; missing/inadequate: "
+              + "; ".join(gaps) + "\nThese are the standard flags: --torque "
+              "2.0 --speed-torque --deadband 1.5 --backlash 1.5 --armature "
+              "0.02 --latency-range 1 3 --sensor-noise --hardware-obs\n"
+              "(Pass --allow-unrealistic only for an intentional ablation.)",
+              file=sys.stderr, flush=True)
+        sys.exit(2)
+    if gaps:
+        print("WARNING: --allow-unrealistic training with gaps: "
+              + "; ".join(gaps), flush=True)
+    if not args.hardware_obs:
+        print("WARNING: privileged observations enabled (height, joint/root "
+              "velocities, foot contacts). The real robot zeroes these; use "
+              "--hardware-obs for deployment training.", flush=True)
     start_up = curriculum[0] if curriculum else 0.3
+    run_config = {
+        "task": args.task,
+        "seconds": args.seconds,
+        "env_options": _jsonable_opts(env_opts),
+    }
 
     def make():
         return make_gym(task=args.task, seconds=args.seconds,
@@ -413,6 +534,23 @@ def main():
     if args.resume:
         latest = latest_checkpoint(ckpt_dir)
         if latest is not None:
+            cfg_path = checkpoint_config_path(latest)
+            if cfg_path.exists():
+                saved = json.loads(cfg_path.read_text())
+                diffs = config_diff(saved, run_config)
+                if diffs and not args.allow_config_change:
+                    print("REFUSING resume: checkpoint was trained with a "
+                          "different config:\n  " + "\n  ".join(diffs)
+                          + "\nPass --allow-config-change only if intentional.",
+                          file=sys.stderr, flush=True)
+                    sys.exit(2)
+                if diffs:
+                    print("WARNING: resuming with changed config: "
+                          + "; ".join(diffs), flush=True)
+            else:
+                print(f"WARNING: legacy checkpoint {latest.name} has no "
+                      "recorded config; environment match cannot be verified.",
+                      flush=True)
             # VecNormalize.load swaps the saved statistics onto the fresh env.
             vec = VecNormalize.load(str(latest.with_suffix(".vecnorm.pkl")),
                                     raw_vec)
@@ -443,7 +581,8 @@ def main():
         # With reset_num_timesteps=False SB3 adds num_timesteps back onto the
         # budget, so pass the remainder to stop at --timesteps in total.
         callbacks = [CheckpointCallback(ckpt_dir, vec,
-                                        every=args.checkpoint_every)]
+                                        every=args.checkpoint_every,
+                                        config=run_config)]
         if curriculum:
             callbacks.append(GetupCurriculumCallback(
                 curriculum[0], curriculum[1], curriculum[2], args.timesteps))
@@ -460,7 +599,8 @@ def main():
 
     # Eval mirrors training: same env options, randomized starts, same seed.
     metrics = evaluate(model, vec, seconds=args.seconds, task=args.task,
-                       randomize=True, seed=args.seed, **env_opts)
+                       randomize=True, seed=args.seed,
+                       episodes=args.eval_episodes, **env_opts)
     print(json.dumps(metrics, indent=2))
     args.out.with_suffix(".metrics.json").write_text(json.dumps(metrics, indent=2))
 
@@ -468,6 +608,9 @@ def main():
                meta={"torque_nm": args.torque, "task": args.task,
                      "seconds": args.seconds,
                      "reward_preset": args.reward,
+                     "obs_features": args.obs_features,
+                     "obs_feedback": args.obs_feedback,
+                     "hardware_obs": args.hardware_obs,
                      "getup_curriculum": curriculum,
                      # Record the full env so a later replay/benchmark can
                      # reproduce the model this policy was trained on.
