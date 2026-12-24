@@ -455,3 +455,29 @@ randomized like training.
   override precedence, gap reporting, benchmark/eval parity, deterministic
   replay, true-standing latch). Existing old policies are flagged
   `hardware_obs=False` until retrained with `--hardware-obs`.
+
+
+## 2026-12-24 — walk v5 result, heading observation, v6 reward, hardware obs
+
+- **Walk v5 14M** (100 ep, full realism + surface DR + noise): survived
+  **33%**, +1.066 +/- 0.771 m, speed 0.243 m/s, |pitch| 16.0 deg, over70 load
+  60%, slip 0.160 m/s, torque^2 1.19 -> still not physically realistic. v5
+  continuation from the v1 skating policy had not escaped that local optimum.
+  It also shows the straightness problem: mean final yaw -1.7 deg but |yaw|
+  29.4 deg, |lateral| 0.26 m, straightness 0.723.
+- **Heading observation (`--heading-obs`)**: appends `[yaw_error, yaw_rate]`
+  before the clock (walk full 24 -> 26 channels; getup roll 19 -> 21); yaw
+  error is relative yaw since reset, yaw rate is root yaw rate. Firmware
+  integrates gyro Z into `policyYawRad` (reset on POLICY start) and emits
+  `POLICY_HAS_HEADING`; `hardware_obs` does not mask heading because the IMU
+  can measure it. Checked by `check_policy_runtime.py` and `validate_eval.py`.
+- **Walk reward v6 (`--reward v6`)**: caps forward reward at 0.16 m/s, adds
+  torque overload above 0.65 limit, slip/friction-cone saturation, stronger
+  pitch/roll/height/action/power costs, and a default straight-line cost with
+  lateral/yaw error. Intended to be trained fresh with `--hardware-obs
+  --heading-obs`, not continued from the old privileged v1 policy.
+- **BOM consistency**: current 2 Nm policies need 4x DS3218 on swing + hip
+  roll (MG996R's 1.08 Nm is insufficient); BOM updated with the requirement.
+- **Validation**: `validate_eval.py` 20/20; `check_policy_runtime.py` 14
+  policy cases + 8 hardware-obs layout cases; fall-stop 26/26; local smoke
+  train of v6/hardware/heading passed and exports `heading_obs=True`.

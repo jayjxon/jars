@@ -44,7 +44,8 @@ ENV_OPTION_KEYS = (
     "speed_torque", "deadband_deg", "backlash_deg", "armature",
     "latency_range", "noise_scale", "torque_range", "friction_range",
     "softness_range", "jitter_scale", "reward_preset", "straight_weight",
-    "obs_features", "obs_feedback", "hardware_obs", "sensor_noise",
+    "obs_features", "obs_feedback", "hardware_obs", "heading_obs",
+    "sensor_noise",
 )
 _TUPLE_OPTIONS = ("latency_range", "torque_range", "friction_range",
                   "softness_range")
@@ -717,12 +718,43 @@ WALK_V5 = {
     "fall_pen": 100.0,
 }
 
+# Walk reward v6: bounded-progress, clean-gait reward for hardware-realistic
+# observation training.  v5 still bought skating because forward progress was
+# unbounded (~10/step) against a few units of shaping, and it had no heading
+# observation for straight-line control.  v6 caps progress at a realistic
+# target speed, charges actuator overload/friction-cone saturation directly,
+# and includes a default straight-line cost when the heading observation is
+# on.  The policy must earn its forward reward with low tilt, low slip, no
+# saturated servos and a stable heading.
+WALK_V6 = {
+    "speed_w": 2000.0,     # per metre of progress, capped per step
+    "target_speed": 0.16,  # m/s; extra speed earns no forward reward
+    "pitch_w": 8.0,        # per rad torso pitch
+    "roll_w": 4.0,         # per rad torso roll
+    "height_w": 8.0,       # per metre |z - standing_z|
+    "torque_w": 2.5,       # per sum((|tau|/limit)^2)
+    "overload_ratio": 0.65,
+    "overload_w": 8.0,     # per sum(max(|tau|/limit - ratio, 0)^2)
+    "slip_w": 15.0,        # per m/s mean foot-contact slip speed
+    "friction_allow": 0.70,
+    "friction_w": 10.0,    # per max(peak ratio - allow, 0)^2
+    "action_w": 0.03,      # per sum(a^2)
+    "smooth_w": 0.03,      # per sum|a - a_prev|
+    "support_w": 0.15,     # both feet in contact
+    "power_w": 0.01,       # per W actuator power
+    "straight_w": 1.0,     # default straight-line cost (plus --straight-weight)
+    "yaw_rate_w": 0.05,    # per (rad/s)^2 root yaw rate
+    "alive": 0.25,
+    "fall_pen": 100.0,
+}
+
 
 class TarsEnv:
     """Minimal Gym-style env (no gym dependency) for training a walking policy.
 
     obs:  [torso_dz, pitch, pitch_rate, roll, roll_rate, 6 joint pos,
-           6 joint vel, 3 root vel, contacts?, sin/cos clock]
+           6 joint vel, 3 root vel, contacts?, (yaw_err, yaw_rate)?,
+           sin/cos clock]
     act:  6 continuous values in [-1, 1] -> lift/swing/roll targets
 
     task="getup" starts from a random fallen attitude and rewards a staged
@@ -753,7 +785,8 @@ class TarsEnv:
                  turn_target_deg: float = 90.0, turn_rate: float = 0.8,
                  turn_tol_deg: float = 15.0, wide: bool | None = None,
                  straight_weight: float = 0.0,
-                 hardware_obs: bool = False):
+                 hardware_obs: bool = False,
+                 heading_obs: bool = False):
         # wide=None keeps every existing task on the stock joint; getup opts
         # into the +/-166 deg v2 joint so a foot can reach the floor from an
         # inverted pose (the joint range is a limit, not the action scale).
@@ -819,6 +852,11 @@ class TarsEnv:
         # removes the privileged-state gap instead of discovering it on the
         # real robot.
         self.hardware_obs = bool(hardware_obs)
+        # Optional heading channels (relative yaw since reset + yaw rate) for
+        # straight-line walking.  These are measurable on hardware by
+        # integrating the IMU yaw gyro, so hardware_obs does NOT zero them.
+        self.heading_obs = bool(heading_obs)
+        self._heading_yaw0 = 0.0
         self._last_action = np.zeros(6)
         self._last_ctrl = np.zeros(6)
         # getup: upright counts as up-axis > 0.9 for this many steps in a row
@@ -852,7 +890,8 @@ class TarsEnv:
         roll = 2 if obs_features in ("roll", "full") else 0
         contact = 2 if (obs_features == "full" and task != "getup") else 0
         root_vel = 0 if task == "getup" else 3
-        self.obs_dim = 17 + root_vel + roll + contact   # state + optional + clock
+        heading = 2 if self.heading_obs else 0
+        self.obs_dim = (17 + root_vel + roll + contact + heading)
         self.act_dim = 6
         self.rng = np.random.default_rng(seed)
         self.noise_rng = np.random.default_rng(0)
@@ -933,6 +972,7 @@ class TarsEnv:
         self.noise_rng = np.random.default_rng(int(r.integers(0, 2**31)))
         self.gyro_bias = self.noise_rng.normal(0, 0.005)
         p = self.sim.pose()[0]
+        self._heading_yaw0 = self.sim.yaw()
         if self.task == "turn":
             self._turn_yaw0 = self.sim.yaw()
             self._turn_target = _norm(
@@ -1041,6 +1081,15 @@ class TarsEnv:
             else:
                 cl, cr = self.sim.contacts()
                 parts.append(np.array([float(cl), float(cr)]))
+        if self.heading_obs:
+            yaw_err = _norm(self.sim.yaw() - self._heading_yaw0)
+            yaw_rate = float(self.sim.data.qvel[5])
+            if self.sensor_noise:
+                r = self.noise_rng
+                s = self.noise_scale
+                yaw_err += r.normal(0, 0.01 * s)
+                yaw_rate += r.normal(0, 0.05 * s)
+            parts.append(np.array([yaw_err, yaw_rate]))
         parts.append(clock)
         return np.concatenate(parts).astype(np.float32)
 
@@ -1115,6 +1164,45 @@ class TarsEnv:
                 yaw_err = _norm(self.sim.yaw() - self._walk_yaw0)
                 reward -= self.straight_weight * (
                     (dy / 0.20) ** 2 + (yaw_err / 0.35) ** 2)
+            fall_pen = c["fall_pen"]
+        elif self.reward_preset == "v6":
+            c = WALK_V6
+            dx = pos[0] - x0
+            dt = 1.0 / CTRL_HZ
+            progress = min(dx, c["target_speed"] * dt)
+            roll = self.sim.roll()
+            limits = np.maximum(
+                np.abs(self.sim.model.actuator_forcerange[:, 0]), 1e-6)
+            tau_ratio = np.clip(
+                np.abs(self.sim.data.actuator_force) / limits, 0.0, 1.0)
+            torque_sq = float(np.sum(tau_ratio ** 2))
+            overload = float(np.sum(
+                np.maximum(tau_ratio - c["overload_ratio"], 0.0) ** 2))
+            slip = self.sim.foot_slip()
+            _, fr_max = self.sim.foot_friction_ratio()
+            fr_over = max(0.0, float(fr_max) - c["friction_allow"]) ** 2
+            yaw_err = _norm(self.sim.yaw() - self._walk_yaw0)
+            yaw_rate = float(self.sim.data.qvel[5])
+            dy = pos[1] - self._walk_y0
+            reward = (
+                c["speed_w"] * progress
+                - c["pitch_w"] * abs(pitch)
+                - c["roll_w"] * abs(roll)
+                - c["height_w"] * abs(pos[2] - self.sim.standing_z)
+                - c["torque_w"] * torque_sq
+                - c["overload_w"] * overload
+                - c["slip_w"] * slip
+                - c["friction_w"] * fr_over
+                - c["action_w"] * float(np.sum(a * a))
+                - c["smooth_w"] * action_delta
+                - c["power_w"] * self.sim.power()
+                - c["yaw_rate_w"] * yaw_rate ** 2
+                + c["support_w"] * (1.0 if (cl and cr) else 0.0)
+                + c["alive"]
+            )
+            straight = c["straight_w"] + self.straight_weight
+            reward -= straight * (
+                (dy / 0.20) ** 2 + (yaw_err / 0.35) ** 2)
             fall_pen = c["fall_pen"]
         else:
             dx = pos[0] - x0

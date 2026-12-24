@@ -40,8 +40,11 @@ Then flash and use the serial commands:
   `full` = 19, `basic` = 17). `gen_policy_header.py` derives this from the JSON
   (`--obs` overrides) and warns if `hardware_obs` is not recorded true.
 - Train deployment policies with `--hardware-obs`: the firmware zeros height
-  error, joint/root velocities and foot contacts. Host parity (Python vs C++
-  MLP/linear forward + simulator `hardware_obs` layout) is checked by
+  error, joint/root velocities and foot contacts. Heading channels are
+  measurable on the robot via gyro integration, so `--hardware-obs` does not
+  mask them; add `--heading-obs` for straight-line policies
+  (`POLICY_HAS_HEADING`). Host parity (Python vs C++ MLP/linear forward +
+  simulator `hardware_obs` layout with/without heading) is checked by
   `python tars/firmware/tools/check_policy_runtime.py`.
 - `FALL STOP` still applies while a policy runs: tilt over 30° stops the
   policy and the gait.
@@ -90,16 +93,19 @@ in `tars/sim/tars_sim.py`:
 ```
 [torso_dz, pitch, pitch_rate, (roll, roll_rate),
  6 joint positions, 6 joint velocities, 3 root linear velocities,
- (2 foot contacts), clock sin, clock cos]
+ (2 foot contacts), (yaw_error, yaw_rate), clock sin, clock cos]
 ```
 
 `roll/roll_rate` only exist for `obs_features=roll|full`, foot contacts only
 for `full` on non-getup tasks, getup policies omit the root-velocity block
-entirely, and the clock is always last (1 Hz, from the tick counter).
+entirely, `(yaw_error, yaw_rate)` only exist when the policy was trained with
+`--heading-obs` (`POLICY_HAS_HEADING`), and the clock is always last (1 Hz,
+from the tick counter).
 
 | Channel | On the robot |
 |---|---|
 | pitch, pitch rate, roll, roll rate | measured: MPU6050 + complementary filter (converted to rad, rad/s) |
+| yaw error, yaw rate (heading-obs policies) | yaw rate from MPU6050 gyro Z, yaw error integrated since `POLICY` start (reset per policy run; check `GYRO_YAW_SIGN`) |
 | 6 joint positions | measured with AS5600 encoders, otherwise the commanded angles (lift m, swing/roll rad) |
 | torso height error | not measured: 0 |
 | 6 joint velocities | not measured: 0 |

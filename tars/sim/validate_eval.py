@@ -67,6 +67,9 @@ explicit_null = policy_env_options({
 })
 check("stored env_options null beats top-level fallback",
       "latency_range" not in explicit_null, str(explicit_null))
+check("heading_obs metadata round-trips",
+      policy_env_options({"task": "walk", "heading_obs": True})
+      .get("heading_obs") is True)
 
 walk_data = json.loads((POLICIES / "ppo_walk_robust_t20.mlp.json").read_text())
 full_opts = policy_env_options(walk_data)
@@ -141,6 +144,29 @@ check("settled standing pose latches true standing",
       f"loads={info.get('foot_loads')}")
 check("true-standing threshold is 0.95 not old 0.9",
       GETUP["stand_up"] > 0.9 and env.stage_thresholds[-1] == 0.95)
+
+# 4. heading observations + v6 reward --------------------------------------
+base_env = TarsEnv(max_steps=50, task="walk", sensor_noise=False,
+                   randomize=False, obs_features="full")
+head_env = TarsEnv(max_steps=50, task="walk", sensor_noise=False,
+                   randomize=False, obs_features="full", heading_obs=True,
+                   hardware_obs=True, reward_preset="v6")
+base_env.reset()
+head_env.reset()
+check("heading_obs appends exactly two channels",
+      head_env.obs_dim == base_env.obs_dim + 2,
+      f"{head_env.obs_dim} vs {base_env.obs_dim}")
+obs = head_env.obs()
+yaw_now = head_env.sim.yaw() - head_env._heading_yaw0
+yaw_err = (yaw_now + np.pi) % (2 * np.pi) - np.pi
+check("heading channels match yaw error and yaw rate",
+      abs(float(obs[-4]) - yaw_err) < 1e-6
+      and abs(float(obs[-3]) - float(head_env.sim.data.qvel[5])) < 1e-6,
+      f"obs={obs[-4:].tolist()}")
+obs6, r6, d6, _ = head_env.step(np.zeros(head_env.act_dim))
+check("v6 reward is finite on a masked-heading env",
+      np.isfinite(r6) and obs6.shape == (head_env.obs_dim,),
+      f"r={r6:.3f} dim={len(obs6)}")
 
 n = len(results)
 print(f"\n{sum(results)}/{n} checks passed")

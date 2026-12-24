@@ -33,7 +33,7 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
              mass_kg=None, battery_kg=None, fallen_max_up=0.3,
              reward_preset="v1", straight_weight=0.0,
              obs_features="full", obs_feedback="measured",
-             hardware_obs=False):
+             hardware_obs=False, heading_obs=False):
     import gymnasium as gym
     from gymnasium import spaces
 
@@ -59,7 +59,8 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
                                straight_weight=straight_weight,
                                obs_features=obs_features,
                                obs_feedback=obs_feedback,
-                               hardware_obs=hardware_obs)
+                               hardware_obs=hardware_obs,
+                               heading_obs=heading_obs)
             self.observation_space = spaces.Box(
                 -np.inf, np.inf, (self.env.obs_dim,), np.float32)
             self.action_space = spaces.Box(
@@ -103,7 +104,8 @@ def evaluate(model, vec_norm=None, torque_nm=None, seconds=8.0,
     Every TarsEnv option (sensor_noise, latency_range, noise_scale,
     torque_range, jitter_scale, speed_torque, deadband_deg, backlash_deg,
     armature, roll_torque_nm, mass_kg, battery_kg, friction_range,
-    softness_range, obs_features, obs_feedback, hardware_obs, ...) is passed
+    softness_range, obs_features, obs_feedback, hardware_obs, heading_obs,
+    ...) is passed
     through, so post-training eval uses the exact training environment.
     The summary reports means over ``episodes`` and survival/success as %.
     """
@@ -307,11 +309,12 @@ def main():
     ap.add_argument("--seconds", type=float, default=8.0)
     ap.add_argument("--task", choices=["walk", "turn", "getup"], default="walk",
                     help="getup trains self-righting from random fallen poses")
-    ap.add_argument("--reward", choices=["v1", "v2", "v4", "v5"],
+    ap.add_argument("--reward", choices=["v1", "v2", "v4", "v5", "v6"],
                     default="v1",
                     help="reward preset; v4 is turn's bounded yaw-rate "
-                         "tracking; v5 is the physical-realism walk reward "
-                         "(torque demand, contact slip, posture and height)")
+                         "tracking; v5 is the first physical-realism walk "
+                         "reward; v6 caps target speed and strongly charges "
+                         "overload, slip, friction-cone use and heading drift")
     ap.add_argument("--straight-weight", type=float, default=0.0,
                     help="walk only: weight of the quadratic straight-line "
                          "penalty on lateral offset and heading error "
@@ -334,6 +337,10 @@ def main():
                     help="zero channels absent on the real robot exactly as "
                          "firmware does (height error, joint/root velocities, "
                          "foot contacts); train/eval with this for deployment")
+    ap.add_argument("--heading-obs", action="store_true",
+                    help="append (yaw error since reset, yaw rate) channels; "
+                         "measurable on hardware via IMU yaw gyro integration "
+                         "and required for closed-loop straight-line control")
     ap.add_argument("--eval-episodes", type=int, default=20,
                     help="post-training eval episodes (not the benchmark; "
                          "use >=100 episode benchmarks for decisions)")
@@ -481,6 +488,7 @@ def main():
                     obs_features=args.obs_features,
                     obs_feedback=args.obs_feedback,
                     hardware_obs=args.hardware_obs,
+                    heading_obs=args.heading_obs,
                     latency_range=args.latency_range,
                     noise_scale=args.noise_scale,
                     torque_range=args.torque_range,
@@ -611,6 +619,7 @@ def main():
                      "obs_features": args.obs_features,
                      "obs_feedback": args.obs_feedback,
                      "hardware_obs": args.hardware_obs,
+                     "heading_obs": args.heading_obs,
                      "getup_curriculum": curriculum,
                      # Record the full env so a later replay/benchmark can
                      # reproduce the model this policy was trained on.

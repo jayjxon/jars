@@ -126,6 +126,8 @@ constexpr uint8_t MPU_ADDR = 0x68;
 bool imuOk = false;
 float tiltPitch = 0, tiltRoll = 0;
 float gyroPitchDps = 0, gyroRollDps = 0;  // last gyro rates, deg/s
+float gyroYawDps = 0;                     // yaw gyro rate, deg/s
+float policyYawRad = 0;                   // integrated yaw since policy start
 unsigned long lastImuUs = 0;
 unsigned long lastImuOkMs = 0;           // last successful IMU read
 
@@ -179,6 +181,7 @@ constexpr float ACC_PITCH_SIGN = -1.0f;  // standard MPU axes read -pitch
 constexpr float GYRO_PITCH_SIGN = 1.0f;
 constexpr float ACC_ROLL_SIGN = 1.0f;
 constexpr float GYRO_ROLL_SIGN = 1.0f;
+constexpr float GYRO_YAW_SIGN = 1.0f;   // bench-check yaw axis sign like roll/pitch
 
 int16_t readWord() {
   uint8_t hi = Wire.read();
@@ -222,11 +225,16 @@ void imuTick() {
   // Axis mapping depends on how the IMU is mounted - swap gx/gy here if needed.
   float pitchRate = GYRO_PITCH_SIGN * gy / 131.0f;   // deg/s
   float rollRate = GYRO_ROLL_SIGN * gx / 131.0f;
+  float yawRate = GYRO_YAW_SIGN * gz / 131.0f;
   gyroPitchDps = pitchRate;
   gyroRollDps = rollRate;
+  gyroYawDps = yawRate;
 
   tiltPitch = 0.98f * (tiltPitch + pitchRate * dt) + 0.02f * accPitch;
   tiltRoll = 0.98f * (tiltRoll + rollRate * dt) + 0.02f * accRoll;
+  policyYawRad += yawRate * DEG_TO_RAD * dt;
+  if (policyYawRad > PI) policyYawRad -= 2.0f * PI;
+  else if (policyYawRad < -PI) policyYawRad += 2.0f * PI;
 }
 
 // ------------------------------------------------------- servo-rail power
@@ -539,6 +547,8 @@ void build_observation(float *obs) {
     // simulator units: lift metres, swing/roll radians
     in.joint[i] = (i < 2) ? meas[i] * 0.001f : meas[i] * DEG_TO_RAD;
   }
+  in.yawRad = policyYawRad;
+  in.yawRateRad = gyroYawDps * DEG_TO_RAD;
   in.clockPhase = policyClock;
   layout_observation(in, obs);
 }
@@ -683,6 +693,7 @@ void handleLine(String line) {
     walking = false;
     gesture = -1;
     policyClock = 0;
+    policyYawRad = 0;
 #else
     Serial.println("POLICY NONE");
 #endif

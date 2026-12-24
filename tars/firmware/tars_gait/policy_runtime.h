@@ -9,13 +9,15 @@
  *
  *   [torso_dz, pitch, pitch_rate, (roll, roll_rate),
  *    6 joint pos, 6 joint vel, (3 root vel), (2 foot contacts),
- *    clock sin, clock cos]
+ *    (yaw_err, yaw_rate), clock sin, clock cos]
  *
  * where roll exists for obs_features roll/full, foot contacts exist only for
- * full on non-getup tasks, and getup policies omit the root-velocity pair
- * entirely (TarsEnv deletes it). Clock is always last. Joint order is lift_l,
- * lift_r, swing_l, swing_r, roll_l, roll_r in simulator units (metres for
- * lift, radians for swing/roll).
+ * full on non-getup tasks, heading channels exist when POLICY_HAS_HEADING is
+ * true (yaw error relative to policy start + yaw rate, measurable from the
+ * yaw gyro), and getup policies omit the root-velocity pair entirely
+ * (TarsEnv deletes it). Clock is always last. Joint order is lift_l, lift_r,
+ * swing_l, swing_r, roll_l, roll_r in simulator units (metres for lift,
+ * radians for swing/roll).
  */
 #pragma once
 
@@ -29,6 +31,8 @@ struct PolicyInputs {
   float rollRad;
   float rollRateRad;
   float joint[6];    // lift m, swing/roll rad - measured or commanded
+  float yawRad;      // integrated yaw relative to policy start (heading error)
+  float yawRateRad;  // yaw gyro rate, rad/s
   float clockPhase;  // radians, 1 Hz gait clock like the simulator
 };
 
@@ -36,7 +40,8 @@ struct PolicyInputs {
 inline void layout_observation(const PolicyInputs &in, float *obs) {
   static_assert(POLICY_OBS == 17 + 2 * (POLICY_HAS_ROLL ? 1 : 0)
                               + 3 * (POLICY_HAS_ROOT_VEL ? 1 : 0)
-                              + 2 * (POLICY_HAS_CONTACT ? 1 : 0),
+                              + 2 * (POLICY_HAS_CONTACT ? 1 : 0)
+                              + 2 * (POLICY_HAS_HEADING ? 1 : 0),
                 "policy.h observation size does not match its feature flags");
   int i = 0;
   obs[i++] = 0.0f;  // torso height error: no height sensor
@@ -54,6 +59,10 @@ inline void layout_observation(const PolicyInputs &in, float *obs) {
   if (POLICY_HAS_CONTACT) {                     // no foot switches fitted
     obs[i++] = 0.0f;
     obs[i++] = 0.0f;
+  }
+  if (POLICY_HAS_HEADING) {
+    obs[i++] = in.yawRad;                       // relative yaw since start
+    obs[i++] = in.yawRateRad;                   // yaw gyro rate
   }
   obs[i++] = sinf(in.clockPhase);
   obs[i++] = cosf(in.clockPhase);

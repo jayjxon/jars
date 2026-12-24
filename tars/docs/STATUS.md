@@ -30,7 +30,7 @@ on jj-desktop but interrupted when the host went down.
 | Trainers `train_policy.py`, `ppo_train.py` | PPO: checkpoint/resume with `.config.json` config guard, gSDE, arch flags, getup curriculum, surface DR; `evaluate()` forwards every env option, multi-episode eval, `--hardware-obs`, `--obs-features`, `--obs-feedback`, refusal outside full realism (`--allow-unrealistic` only for ablation). Legacy ARS warns that it has no realism/hardware-obs flags. | PPO is seed-sensitive; hyperparameter sweep partial. Walk v5/getup true-stand retrains still pending. |
 | Benchmark `benchmark_policy.py`, `eval_report.py`, `turn_benchmark.py`, `getup_benchmark.py` | All standalone benchmarks reconstruct policy `env_options` (stored values authoritative, explicit CLI overrides win, legacy top-level fields merged, missing sensor noise defaults on), report realism gaps + surface DR, and forward full servo realism. Walk benchmark reports pitch/roll, height error, torque², slip and over-70% load. Getup benchmark reports true standing/final standing/z/height error over the full duration. `eval_report.py` replays the same env options and has bootstrap/Wilson CIs + Welch/Fisher. | Current stored policies honestly report a `hardware_obs=False` gap until retrained with `--hardware-obs`; 20-episode default still noisy (>=100 for decisions). |
 | Servo realism | Speed-torque net-force clamp matches MG996R datasheet; deadband/backlash/armature/latency flags all validated. | Values (deadband 1.5°, backlash 1.5°, armature 0.02 kg·m², 20-60 ms) are estimates pending bench measurement. |
-| Firmware POLICY `firmware/tars_gait/` | Compiles clean for ESP32-S3 (arduino-cli, esp32 core 4.0.0, 3 FQBNs, 11% flash / 7% RAM). Fall-stop hardened, 26/26 host checks. MLP runtime applies VecNormalize mean/std + clip; obs layout is task-aware (getup drops root velocity and contacts; walk full=24/roll=22/basic=20, getup roll/full=19/basic=17); `check_policy_runtime.py` passes 10/10 Python/C++ forward/layout cases plus exact hardware-obs layout parity. `gen_policy_header.py` warns if the policy was not trained with `--hardware-obs`. | `policy.h` absent (generated per policy); firmware zeros unmeasured channels (height, joint/root velocities, contacts), so old privileged policies still have a deployment observation gap. Flashing + all calibration need hardware. |
+| Firmware POLICY `firmware/tars_gait/` | Compiles clean for ESP32-S3 (arduino-cli, esp32 core 4.0.0, 3 FQBNs, 11% flash / 7% RAM). Fall-stop hardened, 26/26 host checks. MLP runtime applies VecNormalize mean/std + clip; obs layout is task-aware (getup drops root velocity and contacts; walk full=24/roll=22/basic=20, getup roll/full=19/basic=17, optional `--heading-obs` adds yaw error + yaw rate = +2 channels; firmware integrates gyro Z since POLICY start); `check_policy_runtime.py` passes 14 Python/C++ forward/layout cases plus 8 exact hardware-obs layout cases; `gen_policy_header.py` warns if the policy was not trained with `--hardware-obs`. | `policy.h` absent (generated per policy); firmware zeros unmeasured channels (height, joint/root velocities, contacts), so old privileged policies still have a deployment observation gap. Flashing + all calibration need hardware. |
 | Encoders | AS5600-over-TCA9548A code, backlash/stuck reporting, per-joint fallback. | Never run on hardware; `ENC_ZERO_DEG`/`ENC_SIGN`/`ENC_SCALE` unset; WIRING.md has no mux section. |
 | IMU / fall stop | MPU6050 init, complementary filter, 30° FALL STOP, low-voltage/IMU-failure latch, INA226 monitor. | Never run on hardware; axis signs are placeholders; accepts WHO_AM_I 0x68/0x70/0x98 (MPU6500 yes, ICM-20948 no). |
 | Brain `gemini_live.py` | REST text, Live file-stream and mock modes; 77/77 tests pass. | Verified only in mock; no real-key run. `--live` takes a 16 kHz wav, not a mic; no AEC, wake word or VAD. `requests`/`websockets`/`pyserial` absent from `.venv`. |
@@ -62,12 +62,12 @@ on jj-desktop but interrupted when the host went down.
   --hardware-obs`. Checkpoints record task/seconds/env_options; `--resume`
   refuses config changes unless `--allow-config-change`. Surface DR flags are
   preserved in exports; post-training eval uses the same env options.
-- **Regression checks.** `tars/sim/validate_eval.py` 16/16 pins legacy merge,
+- **Regression checks.** `tars/sim/validate_eval.py` 20/20 pins legacy merge,
   override precedence/null isolation, stored-vs-override gap reporting,
-  benchmark/eval episode parity, deterministic replay and true-standing
-  latching. `validate_physics.py` 11/11; `check_policy_runtime.py` passes 10
-  Python/C++ policy cases + 5 simulator hardware-obs layout cases; fall-stop
-  host test 26/26.
+  benchmark/eval episode parity, deterministic replay, true-standing latching,
+  heading observation layout and v6 reward. `validate_physics.py` 11/11;
+  `check_policy_runtime.py` passes 14 Python/C++ policy cases (with/without
+  heading) + 8 simulator hardware-obs layout cases; fall-stop host test 26/26.
 - **Known gap:** all policies in `policies/` predate `--hardware-obs` and are
   flagged for privileged observations; retrain/evaluate deployment policies
   with `--hardware-obs` (or record the gap explicitly when doing ablations).
@@ -118,8 +118,9 @@ INA226, Pi 5, and don't order prints until the CAD is validated.
 3. [PARTIAL] Servo bench calibration (WIRING covers swing/lift neutral only;
    roll and a calibration record missing).
 4. [DONE - compile only] ESP32 toolchain; flashing procedure still missing.
-5. [PARTIAL] Policy generation (`gen_policy_header.py` works; fix MLP
-   normalization first).
+5. [PARTIAL] Policy generation (`gen_policy_header.py` works; MLP
+   normalization and heading layout fixed and host-verified; still needs
+   target ESP32 verification).
 6. [PARTIAL] Power tree (fuse/switch parts and bench-PSU steps missing).
 7. [MISSING] First-boot bring-up: Pi image, UART, `TILT`, `ENC`, `STOP`,
    `POLICY` on blocks.

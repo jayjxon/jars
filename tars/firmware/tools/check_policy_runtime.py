@@ -39,8 +39,8 @@ HARNESS = r'''
 int main(int argc, char **argv) {
   bool layout = argc > 1 && std::strcmp(argv[1], "layout") == 0;
   if (layout) {
-    float v[12];
-    for (int j = 0; j < 12; j++) {
+    float v[13];
+    for (int j = 0; j < 13; j++) {
       if (std::scanf("%f", &v[j]) != 1) return 2;
     }
     PolicyInputs in;
@@ -50,6 +50,8 @@ int main(int argc, char **argv) {
     in.rollRateRad = v[3];
     for (int j = 0; j < 6; j++) in.joint[j] = v[4 + j];
     in.clockPhase = v[10];
+    in.yawRad = v[11];
+    in.yawRateRad = v[12];
     float obs[POLICY_OBS];
     layout_observation(in, obs);
     for (int j = 0; j < POLICY_OBS; j++) {
@@ -77,13 +79,16 @@ def run(cmd, **kwargs):
 
 
 def make_policy(task: str, obs_features: str, kind: str,
-                bins: int = 1) -> tuple[dict, int]:
+                bins: int = 1, heading_obs: bool = False) -> tuple[dict, int]:
     rng = random.Random(1234 + bins + len(obs_features) * 7
-                         + (100 if task == "getup" else 0))
+                         + (100 if task == "getup" else 0)
+                         + (1000 if heading_obs else 0))
     has_roll = obs_features in ("roll", "full")
     has_contact = obs_features == "full" and task != "getup"
     has_root_vel = task != "getup"
-    dim = 17 + 2 * has_roll + 2 * has_contact + 3 * has_root_vel
+    has_heading = bool(heading_obs)
+    dim = (17 + 2 * has_roll + 2 * has_contact + 3 * has_root_vel
+           + 2 * has_heading)
     if kind == "mlp":
         layers = []
         sizes = [dim, 12, 8, JOINTS]
@@ -96,7 +101,7 @@ def make_policy(task: str, obs_features: str, kind: str,
         return {
             "kind": "mlp", "activation": "tanh", "layers": layers,
             "task": task, "obs_features": obs_features,
-            "hardware_obs": True,
+            "hardware_obs": True, "heading_obs": has_heading,
             "obs_mean": [rng.uniform(-1.0, 1.0) for _ in range(dim)],
             "obs_std": [rng.uniform(0.2, 2.0) for _ in range(dim)],
         }, dim
@@ -104,7 +109,8 @@ def make_policy(task: str, obs_features: str, kind: str,
          for _ in range(JOINTS * bins)]
     return {
         "kind": "linear", "task": task, "obs_features": obs_features,
-        "hardware_obs": True, "policy_bins": bins,
+        "hardware_obs": True, "heading_obs": has_heading,
+        "policy_bins": bins,
         "A": A,
         "mean": [rng.uniform(-1.0, 1.0) for _ in range(dim)],
         "std": [rng.uniform(0.2, 2.0) for _ in range(dim)],
@@ -140,10 +146,12 @@ def python_forward(data: dict, obs: list[float]) -> list[float]:
             for row in A]
 
 
-def expected_layout(task: str, obs_features: str, vals: list[float]):
+def expected_layout(task: str, obs_features: str, vals: list[float],
+                    heading_obs: bool = False):
     pitch, pitch_rate, roll, roll_rate = vals[:4]
     joints = vals[4:10]
     phase = vals[10]
+    yaw, yaw_rate = vals[11], vals[12]
     has_roll = obs_features in ("roll", "full")
     has_contact = obs_features == "full" and task != "getup"
     has_root_vel = task != "getup"
@@ -156,6 +164,8 @@ def expected_layout(task: str, obs_features: str, vals: list[float]):
         obs += [0.0] * 3
     if has_contact:
         obs += [0.0, 0.0]
+    if heading_obs:
+        obs += [yaw, yaw_rate]
     obs += [math.sin(phase), math.cos(phase)]
     return obs
 
@@ -183,8 +193,8 @@ def check_close(got: list[float], want: list[float], what: str,
 
 
 def check_policy_case(tmp: Path, task: str, obs_features: str, kind: str,
-                      bins: int = 1) -> tuple[Path, dict, int]:
-    data, dim = make_policy(task, obs_features, kind, bins)
+                      bins: int = 1, heading_obs: bool = False) -> tuple[Path, dict, int]:
+    data, dim = make_policy(task, obs_features, kind, bins, heading_obs)
     exe = compile_harness(tmp, data, dim)
     rng = random.Random(99 + dim)
 
@@ -204,27 +214,30 @@ def check_policy_case(tmp: Path, task: str, obs_features: str, kind: str,
     for n, (obs, got) in enumerate(zip(samples, got_rows)):
         want = python_forward(data, obs)
         check_close(got, want,
-                    f"{what(task, obs_features, kind, bins)} forward[{n}]")
+                    f"{what(task, obs_features, kind, bins, heading_obs)} "
+                    f"forward[{n}]")
 
     # Layout pass: structure matches the simulator observation layout.
     if kind == "mlp":
         for n in range(5):
             vals = [rng.uniform(-1.5, 1.5) for _ in range(10)]
             vals.append(rng.uniform(-math.pi, math.pi))
-            # Harness reads 12 inputs; the last one is unused padding.
-            stdin = " ".join(f"{v:.9g}" for v in (*vals, 0.0)) + "\n"
+            vals += [rng.uniform(-math.pi, math.pi),
+                     rng.uniform(-2.0, 2.0)]
+            stdin = " ".join(f"{v:.9g}" for v in vals) + "\n"
             out = run([str(exe), "layout"], input=stdin,
                       capture_output=True).stdout.strip()
             got = [float(v) for v in out.split()]
-            want = expected_layout(task, obs_features, vals)
+            want = expected_layout(task, obs_features, vals, heading_obs)
             check_close(got, want,
-                        f"{what(task, obs_features, kind, bins)} layout[{n}]",
-                        tol=2e-6)
+                        f"{what(task, obs_features, kind, bins, heading_obs)} "
+                        f"layout[{n}]", tol=2e-6)
     return exe, data, dim
 
 
-def what(task, obs_features, kind, bins):
-    return f"{kind}(task={task},obs={obs_features},bins={bins})"
+def what(task, obs_features, kind, bins, heading_obs=False):
+    return (f"{kind}(task={task},obs={obs_features},bins={bins},"
+            f"heading={int(bool(heading_obs))})")
 
 
 def check_sim_hardware_obs(exes: dict, tmp: Path) -> None:
@@ -234,15 +247,17 @@ def check_sim_hardware_obs(exes: dict, tmp: Path) -> None:
     from tars_sim import TarsEnv
 
     action = [0.4, -0.3, 0.2, -0.2, 0.1, -0.1]
-    for task, obs_features in (("walk", "full"), ("walk", "roll"),
-                               ("walk", "basic"), ("getup", "roll"),
-                               ("getup", "basic")):
+    for task, obs_features, heading_obs in (
+            ("walk", "full", False), ("walk", "roll", False),
+            ("walk", "basic", False), ("getup", "roll", False),
+            ("getup", "basic", False), ("walk", "full", True),
+            ("walk", "roll", True), ("getup", "roll", True)):
         env = TarsEnv(max_steps=100, task=task, hardware_obs=True,
                       sensor_noise=False, obs_features=obs_features,
-                      randomize=False)
+                      heading_obs=heading_obs, randomize=False)
         ref = TarsEnv(max_steps=100, task=task, hardware_obs=False,
                       sensor_noise=False, obs_features=obs_features,
-                      randomize=False)
+                      heading_obs=heading_obs, randomize=False)
         env.rng = np.random.default_rng(7)
         ref.rng = np.random.default_rng(7)
         obs = env.reset(randomize=False)
@@ -250,13 +265,14 @@ def check_sim_hardware_obs(exes: dict, tmp: Path) -> None:
         for _ in range(3):
             obs, _, _, _ = env.step(action)
             ref_obs, _, _, _ = ref.step(action)
-        key = (task, obs_features)
+        key = (task, obs_features, heading_obs)
         exe, data, dim = exes[key]
+        tag = f"{task}/{obs_features}/heading={int(heading_obs)}"
         if env.obs_dim != dim:
-            raise AssertionError(f"{task}/{obs_features}: env obs_dim "
+            raise AssertionError(f"{tag}: env obs_dim "
                                  f"{env.obs_dim} != generated {dim}")
         if len(obs) != dim or len(ref_obs) != dim:
-            raise AssertionError(f"{task}/{obs_features}: obs length "
+            raise AssertionError(f"{tag}: obs length "
                                  f"{len(obs)}/{len(ref_obs)} != {dim}")
 
         has_roll = obs_features in ("roll", "full")
@@ -271,14 +287,14 @@ def check_sim_hardware_obs(exes: dict, tmp: Path) -> None:
             masked |= set(range(root_end, root_end + 2))
         for idx in masked:
             if abs(float(obs[idx])) > 1e-7:
-                raise AssertionError(f"{task}/{obs_features}: masked obs[{idx}]"
+                raise AssertionError(f"{tag}: masked obs[{idx}]"
                                      f" = {obs[idx]} (expected 0)")
         for idx in range(dim):
             if idx in masked:
                 continue
             if abs(float(obs[idx]) - float(ref_obs[idx])) > 1e-7:
                 raise AssertionError(
-                    f"{task}/{obs_features}: obs[{idx}] changed by "
+                    f"{tag}: obs[{idx}] changed by "
                     f"hardware_obs ({obs[idx]} vs {ref_obs[idx]}); should "
                     "only zero unmeasured channels")
 
@@ -286,8 +302,12 @@ def check_sim_hardware_obs(exes: dict, tmp: Path) -> None:
         # layout_observation() and compare the whole vector.
         joints = [float(v) for v in obs[jpos:jpos + 6]]
         phase = math.atan2(float(obs[-2]), float(obs[-1]))
+        if heading_obs:
+            yaw, yaw_rate = float(obs[-4]), float(obs[-3])
+        else:
+            yaw, yaw_rate = 0.0, 0.0
         vals = [float(obs[1]), float(obs[2]), 0.0, 0.0,
-                *joints, phase, 0.0]
+                *joints, phase, yaw, yaw_rate]
         if has_roll:
             vals[2], vals[3] = float(obs[3]), float(obs[4])
         stdin = " ".join(f"{v:.9g}" for v in vals) + "\n"
@@ -295,34 +315,36 @@ def check_sim_hardware_obs(exes: dict, tmp: Path) -> None:
                   capture_output=True).stdout.strip()
         got = [float(v) for v in out.split()]
         check_close(got, [float(v) for v in obs],
-                    f"sim hardware_obs layout {task}/{obs_features}",
-                    tol=2e-5)
-
+                    f"sim hardware_obs layout {tag}", tol=2e-5)
 
 def main() -> None:
     cases = [
-        ("walk", "full", "mlp", 1),
-        ("walk", "full", "linear", 1),
-        ("walk", "full", "linear", 4),
-        ("walk", "roll", "mlp", 1),
-        ("walk", "basic", "mlp", 1),
-        ("turn", "full", "mlp", 1),
-        ("getup", "full", "mlp", 1),   # getup full == roll 19-channel layout
-        ("getup", "roll", "mlp", 1),
-        ("getup", "basic", "mlp", 1),
-        ("getup", "roll", "linear", 1),
+        ("walk", "full", "mlp", 1, False),
+        ("walk", "full", "linear", 1, False),
+        ("walk", "full", "linear", 4, False),
+        ("walk", "roll", "mlp", 1, False),
+        ("walk", "basic", "mlp", 1, False),
+        ("turn", "full", "mlp", 1, False),
+        ("getup", "full", "mlp", 1, False),   # getup full == roll 19-channel layout
+        ("getup", "roll", "mlp", 1, False),
+        ("getup", "basic", "mlp", 1, False),
+        ("getup", "roll", "linear", 1, False),
+        ("walk", "full", "mlp", 1, True),
+        ("walk", "roll", "linear", 1, True),
+        ("walk", "full", "linear", 4, True),
+        ("getup", "roll", "mlp", 1, True),
     ]
     with tempfile.TemporaryDirectory() as td:
         base = Path(td)
         exes = {}
-        for n, (task, obs_features, kind, bins) in enumerate(cases):
+        for n, (task, obs_features, kind, bins, heading_obs) in enumerate(cases):
             tmp = base / f"case{n}"
             tmp.mkdir()
             exe, data, dim = check_policy_case(tmp, task, obs_features,
-                                               kind, bins)
-            exes[(task, obs_features)] = (exe, data, dim)
+                                               kind, bins, heading_obs)
+            exes[(task, obs_features, heading_obs)] = (exe, data, dim)
             print(f"PASS  C++ runtime parity: "
-                  f"{what(task, obs_features, kind, bins)} "
+                  f"{what(task, obs_features, kind, bins, heading_obs)} "
                   f"obs={dim}")
         check_sim_hardware_obs(exes, base)
         print("PASS  simulator hardware_obs layout matches firmware")

@@ -29,7 +29,7 @@ Print: [Delphant print-in-place TARS](https://www.printables.com/model/225002-ta
 | Part | Qty | Price | Verified listing | Notes |
 |---|---|---|---|---|
 | MG996R metal-gear servo | 6 | $17.99/4-pack | [B0BYD9M1P3](https://www.amazon.com/dp/B0BYD9M1P3) | 55 g each. Real spec: **11 kg·cm @ 6 V (~1.08 Nm)**, stall 1.4-2.5 A |
-| DS3218 servo (hip roll) | 2 | $15.99 | [search](https://www.amazon.com/s?k=ds3218+servo) | Optional 2.1 Nm for single support - MG996R is marginal at the 14 cm stance |
+| DS3218 servo (swing + hip roll) | 4 | ~$32 | [search](https://www.amazon.com/s?k=ds3218+servo) | **Required for the current trained policies**: 2.1 Nm on both swing and hip roll. MG996R's 1.08 Nm is short (getup falls to ~35%, walk artifacts) |
 | PCA9685 16-ch driver | 1 | $6.59 | [B07RMTN4NZ](https://www.amazon.com/dp/B07RMTN4NZ) | Power servos from V+ terminal, not the Pi |
 | 608ZZ bearings | 20 | $6.79 | [B07CVBSC9Y](https://www.amazon.com/dp/B07CVBSC9Y) | 2RS is better for dusty feet |
 | M3 screws + heat-set kit | 1 | $13.98 | [B0G8JLX1HR](https://www.amazon.com/dp/B0G8JLX1HR) | Add [ruthex inserts B08BCRZZS3](https://www.amazon.com/dp/B08BCRZZS3) if not included |
@@ -96,7 +96,7 @@ Print: [Delphant print-in-place TARS](https://www.printables.com/model/225002-ta
 | Subsystem | Estimate |
 |---|---|
 | Printed structure (PETG) | 450-600 g |
-| 6x MG996R servos | 330 g |
+| 4x DS3218 + 2x MG996R servos | ~360 g |
 | 3S 5200 mAh LiPo | 343 g (verified) |
 | Pi Zero 2 W (or Pi 5: 70 g) | 10 g |
 | ESP32-S3 + PCA9685 + wiring | 60 g |
@@ -106,7 +106,7 @@ Print: [Delphant print-in-place TARS](https://www.printables.com/model/225002-ta
 ## Corrections and risks (verified 2026-12-22)
 
 - **Pi Zero 2 W on Amazon costs 4.5x MSRP.** Buy at $15 when in stock.
-- **MG996R torque is often overstated by sellers.** TowerPro spec: 11 kg·cm @ 6 V, not the 13-15 kg·cm seen on marketplace listings. Plan the gait around ~1 Nm.
+- **MG996R torque is often overstated by sellers.** TowerPro spec: 11 kg·cm @ 6 V, not the 13-15 kg·cm seen on marketplace listings. The current full-realism policies require 2 Nm on **both swing and hip roll** (4x DS3218); stock MG996R at ~1.08 Nm fails getup (~35% standing) and walking. Either buy 4 DS3218 or retrain explicitly at 1.08 Nm with much lower expectations.
 - **Servo current is the power budget's weak point:** 6 servos × 1.4-2.5 A stall. The 6 A-continuous UBEC is marginal; stagger moves and keep the 1000 uF on the rail.
 - **MPU6050 is EOL and frequently faked.** Verify WHO_AM_I; consider MPU6500 or ICM-20948.
 - **Cheap encoder stack (~$20-25, +20 g):** 6x AS5600 + TCA9548A mux on the existing I2C bus gives 12-bit absolute joint feedback (backlash and compliance measurement); an INA226 on the servo rail gives stall detection. Far cheaper than ST3215 bus servos (~$100-130).

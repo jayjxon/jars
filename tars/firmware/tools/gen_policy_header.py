@@ -70,29 +70,37 @@ def policy_obs_name(data: dict, override: str | None = None) -> str:
     return "roll" if policy_task(data) == "getup" else "full"
 
 
-def check_obs(obs_dim: int, obs_name: str, task: str) -> tuple[bool, bool, bool]:
+def check_obs(obs_dim: int, obs_name: str, task: str,
+              heading_obs: bool = False) -> tuple[bool, bool, bool, bool]:
     has_roll, has_contact = FEATURES[obs_name]
     has_contact = has_contact and task != "getup"
     has_root_vel = task != "getup"
+    has_heading = bool(heading_obs)
     # 17 = height error + pitch pair + 6 joint pos + 6 joint vel + clock pair
-    expected = 17 + 2 * has_roll + 3 * has_root_vel + 2 * has_contact
+    expected = (17 + 2 * has_roll + 3 * has_root_vel + 2 * has_contact
+                + 2 * has_heading)
     if obs_dim != expected:
         raise SystemExit(
             f"policy observation is {obs_dim} wide but task={task!r} with "
-            f"obs_features={obs_name!r} gives {expected}. Pass "
-            f"--obs basic|roll|full to match how the policy was trained.")
-    return has_roll, has_contact, has_root_vel
+            f"obs_features={obs_name!r}, heading_obs={has_heading} gives "
+            f"{expected}. Pass --obs basic|roll|full to match how the policy "
+            "was trained.")
+    return has_roll, has_contact, has_root_vel, has_heading
 
 
-def layout_block(has_roll: bool, has_contact: bool, has_root_vel: bool) -> str:
+def layout_block(has_roll: bool, has_contact: bool, has_root_vel: bool,
+                 has_heading: bool) -> str:
     return (
         f"constexpr bool POLICY_HAS_ROLL = {'true' if has_roll else 'false'};\n"
         f"constexpr bool POLICY_HAS_CONTACT = {'true' if has_contact else 'false'};\n"
         f"constexpr bool POLICY_HAS_ROOT_VEL = "
-        f"{'true' if has_root_vel else 'false'};\n")
+        f"{'true' if has_root_vel else 'false'};\n"
+        f"constexpr bool POLICY_HAS_HEADING = "
+        f"{'true' if has_heading else 'false'};\n")
 
 
-def linear_header(data: dict, obs_name: str, task: str) -> str:
+def linear_header(data: dict, obs_name: str, task: str,
+                  heading_obs: bool = False) -> str:
     A = data["A"]
     mean, std = data["mean"], data["std"]
     bins = max(1, int(data.get("policy_bins", 1)))
@@ -106,7 +114,8 @@ def linear_header(data: dict, obs_name: str, task: str) -> str:
             raise SystemExit("A has ragged rows")
     if len(mean) != cols or len(std) != cols:
         raise SystemExit(f"mean/std are {len(mean)}/{len(std)}, A expects {cols}")
-    has_roll, has_contact, has_root_vel = check_obs(cols, obs_name, task)
+    has_roll, has_contact, has_root_vel, has_heading = check_obs(
+        cols, obs_name, task, heading_obs)
     flat = [A[b * JOINTS + k][j] for b in range(bins) for k in range(JOINTS)
             for j in range(cols)]
     return (
@@ -114,7 +123,7 @@ def linear_header(data: dict, obs_name: str, task: str) -> str:
         f"constexpr int POLICY_OBS = {cols};\n"
         f"constexpr int POLICY_ACT = {JOINTS};\n"
         f"constexpr int POLICY_BINS = {bins};\n"
-        + layout_block(has_roll, has_contact, has_root_vel)
+        + layout_block(has_roll, has_contact, has_root_vel, has_heading)
         + "#define POLICY_IS_MLP 0\n\n"
         "// action = clip(A[bin] * (obs - mean) / std, -1, 1)\n"
         + c_array("float", "POLICY_MEAN", mean) + "\n"
@@ -123,7 +132,8 @@ def linear_header(data: dict, obs_name: str, task: str) -> str:
     )
 
 
-def mlp_header(data: dict, obs_name: str, task: str) -> str:
+def mlp_header(data: dict, obs_name: str, task: str,
+               heading_obs: bool = False) -> str:
     if data.get("activation", "tanh") != "tanh":
         raise SystemExit("only tanh MLP policies are supported")
     layers = data["layers"]
@@ -148,7 +158,8 @@ def mlp_header(data: dict, obs_name: str, task: str) -> str:
     if sizes[-1] != JOINTS:
         raise SystemExit(
             f"MLP outputs {sizes[-1]} actions; this firmware drives {JOINTS} joints")
-    has_roll, has_contact, has_root_vel = check_obs(in_dim, obs_name, task)
+    has_roll, has_contact, has_root_vel, has_heading = check_obs(
+        in_dim, obs_name, task, heading_obs)
     mean = data.get("obs_mean")
     std = data.get("obs_std")
     if (mean is None) != (std is None):
@@ -171,7 +182,7 @@ def mlp_header(data: dict, obs_name: str, task: str) -> str:
         f"constexpr int POLICY_OBS = {in_dim};\n"
         f"constexpr int POLICY_ACT = {JOINTS};\n"
         f"constexpr int POLICY_BINS = 1;\n"
-        + layout_block(has_roll, has_contact, has_root_vel)
+        + layout_block(has_roll, has_contact, has_root_vel, has_heading)
         + "#define POLICY_IS_MLP 1\n"
         f"constexpr bool POLICY_MLP_USE_NORM = "
         f"{'true' if use_norm else 'false'};\n"
@@ -205,6 +216,10 @@ def main() -> None:
         raise SystemExit(f"unknown obs_features {obs_name!r} in {args.policy}")
     env = data.get("env_options") or {}
     hw_obs = data.get("hardware_obs", env.get("hardware_obs"))
+    raw_heading = data.get("heading_obs")
+    if raw_heading is None:
+        raw_heading = env.get("heading_obs", False)
+    heading_obs = bool(raw_heading)
     warning = ""
     if not hw_obs:
         warning = ("// WARNING: policy was not recorded as trained with "
@@ -212,11 +227,12 @@ def main() -> None:
                    "// so deployment observations will differ from training.\n")
 
     kind = "mlp" if data.get("kind") == "mlp" else "linear"
-    body = (mlp_header(data, obs_name, task) if kind == "mlp"
-            else linear_header(data, obs_name, task))
+    body = (mlp_header(data, obs_name, task, heading_obs) if kind == "mlp"
+            else linear_header(data, obs_name, task, heading_obs))
     header = (
         "// Auto-generated by tars/firmware/tools/gen_policy_header.py - do not edit.\n"
-        f"// Source: {args.policy.name}  (kind={kind}, task={task}, obs={obs_name})\n"
+        f"// Source: {args.policy.name}  (kind={kind}, task={task}, "
+        f"obs={obs_name}, heading={heading_obs})\n"
         + warning + body
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
