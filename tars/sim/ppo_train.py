@@ -297,6 +297,84 @@ def config_diff(saved: dict, current: dict) -> list[str]:
     return diffs
 
 
+def warm_start_from_checkpoint(model, vec, prefix: Path,
+                               new_obs_dim: int) -> dict:
+    """Load matching policy weights/VecNormalize stats into a fresh model.
+
+    Supports copying the same observation layout or adding the two heading
+    channels immediately before the clock (old dim -> new dim = old + 2).
+    NaN-free zero/neutral stats are used for new heading inputs, and the clock
+    columns from the old policy are shifted to the new end.
+    """
+    import pickle
+    import torch
+    from stable_baselines3 import PPO
+
+    stem = Path(str(prefix))
+    if stem.suffix == ".zip":
+        stem = stem.with_suffix("")
+    old_zip = Path(str(stem) + ".zip")
+    old_vec_path = Path(str(stem) + ".vecnorm.pkl")
+    if not old_zip.exists() or not old_vec_path.exists():
+        raise SystemExit(f"--init-from needs {old_zip} and {old_vec_path}")
+    old_model = PPO.load(str(old_zip), device="cpu")
+    old_obs_dim = int(old_model.observation_space.shape[0])
+    delta = new_obs_dim - old_obs_dim
+    if delta not in (0, 2):
+        raise SystemExit(
+            f"--init-from obs dim {old_obs_dim} -> {new_obs_dim} is not "
+            "supported (only identical dimensions or +2 heading channels)")
+    old_sd = old_model.policy.state_dict()
+    new_sd = model.policy.state_dict()
+    loaded = expanded = 0
+    for key, nv in new_sd.items():
+        ov = old_sd.get(key)
+        if ov is None:
+            continue
+        if tuple(ov.shape) == tuple(nv.shape):
+            new_sd[key] = ov.clone()
+            loaded += 1
+        elif (ov.ndim == 2 and nv.ndim == 2
+              and ov.shape[0] == nv.shape[0]
+              and ov.shape[1] == old_obs_dim
+              and nv.shape[1] == new_obs_dim):
+            w = torch.zeros_like(nv)
+            if delta == 0:
+                w[:] = ov
+            else:
+                # Heading pair is inserted just before the final 2 clock cols.
+                k_old = old_obs_dim - 2
+                w[:, :k_old] = ov[:, :k_old]
+                w[:, new_obs_dim - 2:] = ov[:, k_old:]
+            new_sd[key] = w
+            expanded += 1
+            loaded += 1
+        else:
+            raise SystemExit(
+                f"--init-from shape mismatch for {key}: "
+                f"{tuple(ov.shape)} vs {tuple(nv.shape)}")
+    model.policy.load_state_dict(new_sd)
+
+    with open(old_vec_path, "rb") as fh:
+        old_vec = pickle.load(fh)
+    om = np.asarray(old_vec.obs_rms.mean)
+    ov = np.asarray(old_vec.obs_rms.var)
+    if delta == 0:
+        nm, nv = om.copy(), ov.copy()
+    else:
+        k_old = old_obs_dim - 2
+        nm = np.zeros(new_obs_dim)
+        nv = np.ones(new_obs_dim)
+        nm[:k_old], nv[:k_old] = om[:k_old], ov[:k_old]
+        nm[new_obs_dim - 2:], nv[new_obs_dim - 2:] = om[k_old:], ov[k_old:]
+    vec.obs_rms.mean = nm
+    vec.obs_rms.var = nv
+    vec.obs_rms.count = old_vec.obs_rms.count
+    return {"old_obs_dim": old_obs_dim, "new_obs_dim": new_obs_dim,
+            "loaded_keys": loaded, "expanded_layers": expanded,
+            "added_channels": delta}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -412,6 +490,12 @@ def main():
                     help="discount factor")
     ap.add_argument("--lr-schedule", action="store_true",
                     help="linear learning rate 3e-4 -> 1e-5 instead of constant")
+    ap.add_argument("--init-from", type=Path, default=None,
+                    help="warm-start fresh training from another checkpoint "
+                         "prefix (.zip + .vecnorm.pkl); existing matching "
+                         "weights are copied and the first layer is expanded "
+                         "for appended heading channels (use when adding "
+                         "--heading-obs to an existing policy)")
     ap.add_argument("--out", type=Path,
                     default=Path("tars/sim/policies/ppo_model"))
     args = ap.parse_args()
@@ -520,8 +604,9 @@ def main():
         print("WARNING: --allow-unrealistic training with gaps: "
               + "; ".join(gaps), flush=True)
     if not args.hardware_obs:
-        print("WARNING: privileged observations enabled (height, joint/root "
-              "velocities, foot contacts). The real robot zeroes these; use "
+        print("WARNING: privileged observations enabled (height, root "
+              "linear velocity, foot contacts). The real robot zeroes these "
+              "(joint velocities are measured from encoders); use "
               "--hardware-obs for deployment training.", flush=True)
     start_up = curriculum[0] if curriculum else 0.3
     run_config = {
@@ -539,6 +624,10 @@ def main():
 
     ckpt_dir = args.out.parent / "checkpoints" / args.out.name
     model, vec = None, None
+    if args.init_from and args.resume:
+        print("--init-from is for a fresh run; do not combine with --resume",
+              file=sys.stderr, flush=True)
+        sys.exit(2)
     if args.resume:
         latest = latest_checkpoint(ckpt_dir)
         if latest is not None:
@@ -584,6 +673,11 @@ def main():
                     use_sde=args.gSDE,
                     sde_sample_freq=4 if args.gSDE else -1,
                     policy_kwargs=policy_kwargs(args.gSDE, args.net_arch))
+        if args.init_from:
+            info = warm_start_from_checkpoint(
+                model, vec, args.init_from,
+                int(model.observation_space.shape[0]))
+            print(f"warm-started from {args.init_from}: {info}", flush=True)
 
     if model.num_timesteps < args.timesteps:
         # With reset_num_timesteps=False SB3 adds num_timesteps back onto the

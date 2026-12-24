@@ -121,8 +121,8 @@ def full_realism_gaps(opts: dict) -> list[str]:
     # these observation slots.  Training/evaluating with them masked is a
     # separate full-realism requirement from the servo/contact envelope.
     if not bool(opts.get("hardware_obs", False)):
-        gaps.append("hardware_obs=False (privileged height/velocity/contact "
-                    "observations; firmware zeros them)")
+        gaps.append("hardware_obs=False (privileged height/root-velocity/"
+                    "contact observations; firmware zeros them)")
     return gaps
 
 
@@ -1064,10 +1064,10 @@ class TarsEnv:
             base[11:20] = 0.0
         if self.hardware_obs:
             # Channels the current robot cannot measure (firmware zeros these
-            # exact slots): height error, joint velocities, root velocity,
-            # and foot switches below.
+            # exact slots): torso height error, root linear velocity and foot
+            # switches below. Joint velocities stay real: the AS5600 encoders
+            # measure joint angles at 50 Hz and firmware differentiates them.
             base[0] = 0.0
-            base[11:17] = 0.0
             base[17:20] = 0.0
         if self.task == "getup":
             # no root linear-velocity sensor on the real robot

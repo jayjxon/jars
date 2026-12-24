@@ -30,10 +30,11 @@ struct PolicyInputs {
   float pitchRateRad;
   float rollRad;
   float rollRateRad;
-  float joint[6];    // lift m, swing/roll rad - measured or commanded
-  float yawRad;      // integrated yaw relative to policy start (heading error)
-  float yawRateRad;  // yaw gyro rate, rad/s
-  float clockPhase;  // radians, 1 Hz gait clock like the simulator
+  float joint[6];     // lift m, swing/roll rad - measured or commanded
+  float jointVel[6];  // lift m/s, swing/roll rad/s - encoder derivative
+  float yawRad;       // integrated yaw relative to policy start (heading error)
+  float yawRateRad;   // yaw gyro rate, rad/s
+  float clockPhase;   // radians, 1 Hz gait clock like the simulator
 };
 
 // Fill one observation vector. Channels the robot cannot measure are zero.
@@ -52,7 +53,7 @@ inline void layout_observation(const PolicyInputs &in, float *obs) {
     obs[i++] = in.rollRateRad;
   }
   for (int j = 0; j < 6; j++) obs[i++] = in.joint[j];
-  for (int j = 0; j < 6; j++) obs[i++] = 0.0f;  // joint velocities: not measured
+  for (int j = 0; j < 6; j++) obs[i++] = in.jointVel[j];  // encoder derivative (0 without encoders)
   if (POLICY_HAS_ROOT_VEL) {
     for (int j = 0; j < 3; j++) obs[i++] = 0.0f;  // root linear velocity: not measured
   }

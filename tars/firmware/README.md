@@ -40,9 +40,10 @@ Then flash and use the serial commands:
   `full` = 19, `basic` = 17). `gen_policy_header.py` derives this from the JSON
   (`--obs` overrides) and warns if `hardware_obs` is not recorded true.
 - Train deployment policies with `--hardware-obs`: the firmware zeros height
-  error, joint/root velocities and foot contacts. Heading channels are
-  measurable on the robot via gyro integration, so `--hardware-obs` does not
-  mask them; add `--heading-obs` for straight-line policies
+  error, root linear velocity and foot contacts. Joint velocities are kept and
+  measured by differentiating AS5600 encoder angles per 20 ms tick (zero if
+  no encoder is valid), and heading channels are measured by integrating the
+  IMU yaw gyro; add `--heading-obs` for straight-line policies
   (`POLICY_HAS_HEADING`). Host parity (Python vs C++ MLP/linear forward +
   simulator `hardware_obs` layout with/without heading) is checked by
   `python tars/firmware/tools/check_policy_runtime.py`.
@@ -108,7 +109,7 @@ from the tick counter).
 | yaw error, yaw rate (heading-obs policies) | yaw rate from MPU6050 gyro Z, yaw error integrated since `POLICY` start (reset per policy run; check `GYRO_YAW_SIGN`) |
 | 6 joint positions | measured with AS5600 encoders, otherwise the commanded angles (lift m, swing/roll rad) |
 | torso height error | not measured: 0 |
-| 6 joint velocities | not measured: 0 |
+| 6 joint velocities | encoder finite difference per tick when encoders are valid; 0 otherwise |
 | 3 root linear velocities | not measured: 0 |
 | foot contacts | not measured (no switches fitted): 0 |
 | clock sin/cos | measured: firmware tick counter |

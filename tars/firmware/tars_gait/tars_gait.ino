@@ -522,6 +522,9 @@ float approach(float current, float target, float maxStep) {
 float policyObs[POLICY_OBS];
 float policyAction[POLICY_ACT];
 float policyClock = 0;  // 1 Hz gait clock, radians, like the simulator
+float policyJointVel[6] = {0, 0, 0, 0, 0, 0};  // sim units (m/s, rad/s)
+float policyPrevMeas[6] = {0, 0, 0, 0, 0, 0};
+bool policyVelHave = false;
 
 // ------------------------------------------------------- observation
 // One vector per 20 ms tick, same layout as TarsEnv.obs() in tars/sim.
@@ -530,11 +533,13 @@ float policyClock = 0;  // 1 Hz gait clock, radians, like the simulator
 //   pitch / pitch rate / roll / roll rate - MPU6050 + complementary filter
 //   six joint positions                  - AS5600 encoders when TARS_ENCODERS,
 //                                          otherwise the commanded angles
+//   six joint velocities                 - encoder finite difference per tick
+//                                          (zero without encoders/fitted sensor)
+//   yaw error / yaw rate (heading-obs)   - MPU6050 gyro Z integrated since start
 //   gait clock (sin, cos)                - tick counter, 1 Hz like the sim
 //
 // Zero-filled because nothing on the robot measures them:
-//   torso height error, six joint velocities, root linear velocity,
-//   foot contacts (no foot switches fitted).
+//   torso height error, root linear velocity, foot contacts (no switches).
 void build_observation(float *obs) {
   PolicyInputs in;
   in.pitchRad = tiltPitch * DEG_TO_RAD;
@@ -547,13 +552,41 @@ void build_observation(float *obs) {
     // simulator units: lift metres, swing/roll radians
     in.joint[i] = (i < 2) ? meas[i] * 0.001f : meas[i] * DEG_TO_RAD;
   }
+  for (int i = 0; i < 6; i++) in.jointVel[i] = policyJointVel[i];
   in.yawRad = policyYawRad;
   in.yawRateRad = gyroYawDps * DEG_TO_RAD;
   in.clockPhase = policyClock;
   layout_observation(in, obs);
 }
 
+void updatePolicyJointVel() {
+  float meas[6];
+  measuredJoints(meas);
+  if (!policyVelHave) {
+    for (int i = 0; i < 6; i++) {
+      policyPrevMeas[i] = meas[i];
+      policyJointVel[i] = 0.0f;
+    }
+    policyVelHave = true;
+    return;
+  }
+  for (int i = 0; i < 6; i++) {
+    bool measured = false;
+#if TARS_ENCODERS
+    measured = encOk[i];
+#endif
+    if (measured) {
+      float raw = (meas[i] - policyPrevMeas[i]) / DT;
+      policyJointVel[i] = (i < 2) ? raw * 0.001f : raw * DEG_TO_RAD;
+    } else {
+      policyJointVel[i] = 0.0f;
+    }
+    policyPrevMeas[i] = meas[i];
+  }
+}
+
 void policyTick() {
+  updatePolicyJointVel();
   build_observation(policyObs);
   policy_forward(policyObs, policyAction);
 
@@ -694,6 +727,8 @@ void handleLine(String line) {
     gesture = -1;
     policyClock = 0;
     policyYawRad = 0;
+    policyVelHave = false;
+    for (int i = 0; i < 6; i++) policyJointVel[i] = 0.0f;
 #else
     Serial.println("POLICY NONE");
 #endif

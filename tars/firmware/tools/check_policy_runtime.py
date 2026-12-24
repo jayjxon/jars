@@ -39,8 +39,8 @@ HARNESS = r'''
 int main(int argc, char **argv) {
   bool layout = argc > 1 && std::strcmp(argv[1], "layout") == 0;
   if (layout) {
-    float v[13];
-    for (int j = 0; j < 13; j++) {
+    float v[19];
+    for (int j = 0; j < 19; j++) {
       if (std::scanf("%f", &v[j]) != 1) return 2;
     }
     PolicyInputs in;
@@ -52,6 +52,7 @@ int main(int argc, char **argv) {
     in.clockPhase = v[10];
     in.yawRad = v[11];
     in.yawRateRad = v[12];
+    for (int j = 0; j < 6; j++) in.jointVel[j] = v[13 + j];
     float obs[POLICY_OBS];
     layout_observation(in, obs);
     for (int j = 0; j < POLICY_OBS; j++) {
@@ -152,6 +153,7 @@ def expected_layout(task: str, obs_features: str, vals: list[float],
     joints = vals[4:10]
     phase = vals[10]
     yaw, yaw_rate = vals[11], vals[12]
+    joint_vels = vals[13:19] if len(vals) >= 19 else [0.0] * 6
     has_roll = obs_features in ("roll", "full")
     has_contact = obs_features == "full" and task != "getup"
     has_root_vel = task != "getup"
@@ -159,7 +161,7 @@ def expected_layout(task: str, obs_features: str, vals: list[float],
     if has_roll:
         obs += [roll, roll_rate]
     obs += joints
-    obs += [0.0] * 6
+    obs += joint_vels
     if has_root_vel:
         obs += [0.0] * 3
     if has_contact:
@@ -224,6 +226,7 @@ def check_policy_case(tmp: Path, task: str, obs_features: str, kind: str,
             vals.append(rng.uniform(-math.pi, math.pi))
             vals += [rng.uniform(-math.pi, math.pi),
                      rng.uniform(-2.0, 2.0)]
+            vals += [rng.uniform(-2.0, 2.0) for _ in range(6)]
             stdin = " ".join(f"{v:.9g}" for v in vals) + "\n"
             out = run([str(exe), "layout"], input=stdin,
                       capture_output=True).stdout.strip()
@@ -278,7 +281,7 @@ def check_sim_hardware_obs(exes: dict, tmp: Path) -> None:
         has_roll = obs_features in ("roll", "full")
         jpos = 5 if has_roll else 3
         jvel = jpos + 6
-        masked = {0} | set(range(jvel, jvel + 6))
+        masked = {0}
         root_end = jvel + 6
         if task != "getup":
             masked |= set(range(root_end, root_end + 3))
@@ -301,13 +304,14 @@ def check_sim_hardware_obs(exes: dict, tmp: Path) -> None:
         # Feed the simulator's measurable channels through the compiled C++
         # layout_observation() and compare the whole vector.
         joints = [float(v) for v in obs[jpos:jpos + 6]]
+        joint_vels = [float(v) for v in obs[jvel:jvel + 6]]
         phase = math.atan2(float(obs[-2]), float(obs[-1]))
         if heading_obs:
             yaw, yaw_rate = float(obs[-4]), float(obs[-3])
         else:
             yaw, yaw_rate = 0.0, 0.0
         vals = [float(obs[1]), float(obs[2]), 0.0, 0.0,
-                *joints, phase, yaw, yaw_rate]
+                *joints, phase, yaw, yaw_rate, *joint_vels]
         if has_roll:
             vals[2], vals[3] = float(obs[3]), float(obs[4])
         stdin = " ".join(f"{v:.9g}" for v in vals) + "\n"
