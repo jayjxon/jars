@@ -730,7 +730,7 @@ WALK_V5 = {
 # saturated servos and a stable heading.
 WALK_V6 = {
     "speed_w": 2000.0,     # per metre of progress, capped per step
-    "target_speed": 0.16,  # m/s; extra speed earns no forward reward
+    "target_speed": 0.18,  # m/s; extra speed earns no forward reward
     "pitch_w": 8.0,        # per rad torso pitch
     "roll_w": 4.0,         # per rad torso roll
     "height_w": 8.0,       # per metre |z - standing_z|
@@ -746,8 +746,8 @@ WALK_V6 = {
     "power_w": 0.01,       # per W actuator power
     "straight_w": 1.0,     # default straight-line cost (plus --straight-weight)
     "yaw_rate_w": 0.05,    # per (rad/s)^2 root yaw rate
-    "alive": 0.25,
-    "fall_pen": 100.0,
+    "alive": 0.35,         # sustained upright time beats a 1 s lunge
+    "fall_pen": 300.0,     # a fall wipes out any short forward burst
 }
 
 
