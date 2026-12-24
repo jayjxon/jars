@@ -894,6 +894,33 @@ WALK_V11 = {
     "fall_pen": 300.0,
 }
 
+# Walk reward v12: v11 clean-gait shaping with stronger slip/torque/overload
+# weights, for fine-tuning an already upright hardware-obs policy.  The
+# clean-gait bonus is still gated by forward speed and rewards stay
+# non-negative while upright.
+WALK_V12 = {
+    "speed_w": 3.0,        # reward/step at capped target speed
+    "target_speed": 0.10,  # m/s realistic clean target
+    "clean_w": 6.0,        # per-step bonus at zero physical cost
+    "pitch_w": 3.0,        # per rad torso pitch
+    "roll_w": 1.5,         # per rad torso roll
+    "height_w": 1.5,       # per metre |z - standing_z|
+    "torque_w": 2.0,       # per sum((|tau|/limit)^2)
+    "overload_ratio": 0.65,
+    "overload_w": 6.0,     # per sum(max(|tau|/limit - ratio, 0)^2)
+    "slip_w": 15.0,        # per m/s mean foot-contact slip speed
+    "friction_allow": 0.65,
+    "friction_w": 6.0,     # per max(peak friction ratio - allow, 0)^2
+    "action_w": 0.02,      # per sum(a^2)
+    "smooth_w": 0.02,      # per sum|a - a_prev|
+    "support_w": 0.0,
+    "power_w": 0.01,       # per W actuator power
+    "straight_w": 0.3,     # default straight-line cost (plus --straight-weight)
+    "yaw_rate_w": 0.03,    # per (rad/s)^2 root yaw rate
+    "alive": 0.0,
+    "fall_pen": 300.0,
+}
+
 
 class TarsEnv:
     """Minimal Gym-style env (no gym dependency) for training a walking policy.
@@ -1470,8 +1497,9 @@ class TarsEnv:
                 - cost
             )
             fall_pen = c["fall_pen"]
-        elif self.reward_preset in ("v10", "v11"):
-            c = WALK_V10 if self.reward_preset == "v10" else WALK_V11
+        elif self.reward_preset in ("v10", "v11", "v12"):
+            c = {"v10": WALK_V10, "v11": WALK_V11,
+                 "v12": WALK_V12}[self.reward_preset]
             dx = pos[0] - x0
             dt = 1.0 / CTRL_HZ
             speed_frac = max(0.0, min(
