@@ -481,3 +481,23 @@ randomized like training.
 - **Validation**: `validate_eval.py` 20/20; `check_policy_runtime.py` 14
   policy cases + 8 hardware-obs layout cases; fall-stop 26/26; local smoke
   train of v6/hardware/heading passed and exports `heading_obs=True`.
+
+
+## 2026-12-24 — getup 20M true-standing audit, reward kernel fix, walk v6 launch
+
+- **Getup `ppo_getup_wide_t20` 16M -> 20M true-standing retrain** (100 ep,
+  8 s, full realism + noise): over feet 91%, max up 0.972, but **0% true
+  standing**; max z mean 0.169 m (standing 0.209 m), final z 0.101 m. The new
+  dense stand attractor used `height_score = 1 - |z-stand|/0.04`, which is
+  exactly zero below `z=0.169 m`, so it gave no gradient from the propped
+  z~0.10 pose and only paid at the transient edge. Fixed `GETUP`:
+  `stand_height_scale=0.12` (gradient over the full lift), `stand_w=0.12`,
+  `bearing_w=0.005`, `both_w=0.01` (reward both feet contact), `height_w=12`,
+  final stage bonus 8.0. True-standing test itself is unchanged.
+- **Walk v6 hardware-realistic training launched** on jj-desktop after the
+  getup benchmark: fresh `ppo_walk_v6_hw_t20`, `--reward v6 --hardware-obs
+  --heading-obs --gSDE --net-arch 128 2 --n-envs 8 --timesteps 10000000`,
+  full realism + friction 0.4-1.0 + softness 0.02-0.05 + noise.
+- Walk v5 14M benchmark (100 ep full realism+DR+noise): 33% survive,
+  +1.066 ± 0.771 m, speed 0.243 m/s, |pitch| 16.0°, over70 60%, slip 0.160
+  m/s, |yaw| 29.4°, lateral 0.26 m, straightness 0.723.

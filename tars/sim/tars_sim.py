@@ -675,14 +675,16 @@ GETUP_STAGES = ((0.5, "reoriented"), (0.7, "over_feet"), (0.95, "standing"))
 #     still won. Here alive + action penalties total < 1.5 per episode.
 GETUP = {
     "up_w": 2.0,          # 1.2 up span -> 2.4, the dominant potential
-    "height_w": 10.0,     # 0.11 m -> 1.1, about one stage
+    "height_w": 12.0,     # 0.11 m -> 1.3, about one stage
     "support_w": 0.5,     # potential for putting a foot on the ground
-    "bearing_w": 0.002,   # per step, <= 0.8 over 400 steps at full weight
-    "stand_w": 0.03,      # dense bonus near true standing height/attitude
+    "bearing_w": 0.005,   # per step, <= 2 over 400 steps at full weight
+    "stand_w": 0.12,      # dense bonus near true standing height/attitude
+    "stand_height_scale": 0.12,  # gradient spans the full 10 cm lift range
+    "both_w": 0.01,       # per step both feet in contact (breaks one-foot prop)
     "power_w": 1e-4,      # ~3 W mean -> 0.12 over an episode
     "action_w": 2e-4,     # random policy ~7 units/step -> <= 0.6
     "alive": 1e-3,        # 0.4/episode, a sixth of the up potential
-    "stage_bonus": (0.5, 1.0, 2.0),   # 3.5 for the full stand
+    "stage_bonus": (0.5, 1.0, 8.0),   # 9.5 for the full stand
     # True standing test. The old success test was only "up > 0.9 with one
     # foot touching", which latched a robot propped upright on its torso
     # bottom at z~0.10 m (half standing height). These thresholds require the
@@ -1260,15 +1262,18 @@ class TarsEnv:
         # height (not propped on its bottom), near vertical, weight on feet.
         # This gives gradient all the way up from the old z~0.10 local optimum.
         z_err = z - self.sim.standing_z
-        height_score = max(0.0, 1.0 - abs(z_err) / 0.04)
+        height_score = max(
+            0.0, 1.0 - abs(z_err) / c["stand_height_scale"])
         attitude_score = max(0.0, up) ** 2
         load_score = min(1.0, (fl + fr) / max(self.weight_n, 1e-6))
         stand_score = height_score * attitude_score * load_score
+        both = 1.0 if (cl and cr) else 0.0
         reward = (
             c["up_w"] * (up - self._last_up)
             + c["height_w"] * (z - self._last_z)
             + c["support_w"] * (support - self._last_support)
             + c["bearing_w"] * bearing
+            + c["both_w"] * both
             + c["stand_w"] * stand_score
             - c["power_w"] * self.sim.power()
             - c["action_w"] * action_delta
