@@ -581,3 +581,36 @@ randomized like training.
   (`hardware_obs=False`); `--hardware-obs` 24M dropped to 0% / over-feet 25%,
   so a height sensor/estimator is required. Hybrid gate not yet implemented in
   firmware or policy JSON; ~50% is below the 85% target.
+
+
+## 2026-12-24 — getup empirical resolution (hybrid + height sensor)
+
+- Diagnosed the 24M getup checkpoint: over-feet 93%, max up 0.988, max z
+  mean 0.174 m, 0% true standing in 8 s. From the observed upright
+  legs-splayed double-support state (z~0.11, geometry splayed ±1.3 rad, loads
+  ~8.5 N each), simply commanding neutral targets raises the torso to
+  z=0.195 m and latches true standing in 200 steps -> mechanics are feasible;
+  failures come from triggering while rolling fast or late in the episode.
+- Tested settle controllers empirically: instant neutral vs ramp/hold/partial
+  masks, roll/pitch feedback, action scaling/low-pass, delays, contact/rate/
+  velocity gates, policy ensembles/rotation, long latches, RL settle-action
+  penalties/no-gSDE fine-tunes; none exceeded ~50% at 8 s. Zero/neutral action
+  at first upright crossing was best. With retries, 40/40 eventually stood
+  (mean 9.96 s; TarsEnv episode cap extended).
+- Implemented hybrid controller in policy JSON/firmware/simulator:
+  `settle_rule {up_threshold: 0.99, hold_steps: 50}` in
+  `ppo_getup_fix24_t20.mlp.json`; `make_act_fn()` applies the gate (episode
+  counter resets on env.n_steps reset); `gen_policy_header.py` emits
+  `POLICY_HAS_SETTLE_RULE`/`POLICY_SETTLE_UP`/`POLICY_SETTLE_HOLD`; firmware
+  `policyTick()` forces neutral actions on upright threshold (IMU up estimate).
+- Added downward height-sensor support: `--height-sensor`/`height_sensor` in
+  `TarsEnv` keeps height error under `hardware_obs` (sim adds 2 mm noise);
+  firmware `TARS_HEIGHT_SENSOR=1` reads calibrated analog rangefinder in
+  `heightSensorTick()`; policy observation layout now carries `heightError`
+  instead of hardcoded 0, checked by `check_policy_runtime.py`.
+- Official `getup_benchmark.py` (100 ep, 8 s, full realism + noise, no surface
+  DR because trained without): **47% true standing** (final 50%, max z 0.211,
+  per quadrant 9/21, 15/31, 10/21, 13/27); at **24 s**: **92% true standing**
+  (final 89%, mean time 9.90 s, final z 0.201, over-feet 100%). Strict 8 s
+  >85% target is not met; real-life consistent recovery requires ~10 s mean /
+  up to 24 s retry window plus height sensor. Documented limitation honestly.

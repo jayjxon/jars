@@ -27,7 +27,13 @@ from tars_sim import (CTRL_HZ, TarsEnv, full_realism_gaps,  # noqa: E402
 
 
 def make_act_fn(data: dict, env: TarsEnv):
-    """Same forward pass as run_policy(): linear / phase-binned / MLP."""
+    """Same forward pass as run_policy(): linear / phase-binned / MLP.
+
+    A policy may also carry a ``settle_rule`` (hybrid getup controller):
+    whenever the observed IMU attitude is nearly upright, override the network
+    with neutral actions for ``hold_steps`` ticks so splayed loaded legs pull
+    the torso to standing. The counter resets with the episode (env.n_steps).
+    """
     if data.get("kind") == "mlp":
         layers = [(np.array(layer["W"]), np.array(layer["b"]))
                   for layer in data["layers"]]
@@ -35,7 +41,7 @@ def make_act_fn(data: dict, env: TarsEnv):
         obs_mean = np.array(data.get("obs_mean", 0.0))
         obs_std = np.array(data.get("obs_std", 1.0))
 
-        def act(obs):
+        def base_act(obs):
             x = obs.astype(np.float64)
             if "obs_mean" in data:   # VecNormalize statistics from PPO
                 x = np.clip((x - obs_mean) / (obs_std + 1e-8), -10.0, 10.0)
@@ -44,34 +50,54 @@ def make_act_fn(data: dict, env: TarsEnv):
                 if i < len(layers) - 1:
                     x = np.tanh(x)
             return np.clip(x, -1.0, 1.0)
-        return act
+    else:
+        A = np.array(data["A"])
+        mean = np.array(data["mean"])
+        std = np.array(data["std"])
+        bins = max(1, int(data.get("policy_bins", 1)))
+        if A.shape[1] != env.obs_dim or A.shape[0] % env.act_dim != 0:
+            raise SystemExit(f"policy {A.shape} does not match env "
+                             f"{env.act_dim}x{env.obs_dim}")
 
-    A = np.array(data["A"])
-    mean = np.array(data["mean"])
-    std = np.array(data["std"])
-    bins = max(1, int(data.get("policy_bins", 1)))
-    if A.shape[1] != env.obs_dim or A.shape[0] % env.act_dim != 0:
-        raise SystemExit(f"policy {A.shape} does not match env "
-                         f"{env.act_dim}x{env.obs_dim}")
+        def base_act(obs):
+            x = (obs - mean) / (std + 1e-8)
+            if bins > 1:
+                act_n = A.shape[0] // bins
+                ang = (math.atan2(x[-2], x[-1]) + 2 * math.pi) % (2 * math.pi)
+                b = min(bins - 1, int(ang / (2 * math.pi / bins)))
+                return np.clip(A[b * act_n:(b + 1) * act_n] @ x, -1.0, 1.0)
+            return np.clip(A @ x, -1.0, 1.0)
+
+    rule = data.get("settle_rule") or {}
+    if not rule:
+        return base_act
+    up_th = float(rule.get("up_threshold", 0.99))
+    hold = max(1, int(rule.get("hold_steps", 50)))
+    state = {"left": 0, "last": None}
 
     def act(obs):
-        x = (obs - mean) / (std + 1e-8)
-        if bins > 1:
-            act_n = A.shape[0] // bins
-            ang = (math.atan2(x[-2], x[-1]) + 2 * math.pi) % (2 * math.pi)
-            b = min(bins - 1, int(ang / (2 * math.pi / bins)))
-            return np.clip(A[b * act_n:(b + 1) * act_n] @ x, -1.0, 1.0)
-        return np.clip(A @ x, -1.0, 1.0)
+        n = int(getattr(env, "n_steps", 0))
+        if state["last"] is None or n < state["last"]:
+            state["left"] = 0
+        state["last"] = n
+        if state["left"] > 0:
+            state["left"] -= 1
+            return np.zeros(env.act_dim)
+        # Getup layouts keep pitch at [1] and roll at [3] (obs_features roll/full)
+        up_est = math.cos(float(obs[1])) * math.cos(float(obs[3]))
+        if up_est > up_th:
+            state["left"] = hold - 1
+            return np.zeros(env.act_dim)
+        return base_act(obs)
     return act
-
 
 def benchmark(path: Path, episodes: int, duration: float, seed0: int,
               mass_kg=None, torque_nm=None, roll_torque_nm=None,
               battery_kg=None, noise=None, speed_torque=None,
               deadband_deg=None, backlash_deg=None, armature=None,
               latency_range=None, friction_range=None, softness_range=None,
-              hardware_obs=None, noise_scale=None, torque_range=None,
-              jitter_scale=None) -> dict:
+              hardware_obs=None, height_sensor=None, noise_scale=None,
+              torque_range=None, jitter_scale=None) -> dict:
     """Benchmark one policy in its recorded environment (unless overridden).
 
     ``None`` means "use the policy JSON's env_options".  Nothing defaults to
@@ -89,6 +115,7 @@ def benchmark(path: Path, episodes: int, duration: float, seed0: int,
         "backlash_deg": backlash_deg, "armature": armature,
         "latency_range": latency_range, "friction_range": friction_range,
         "softness_range": softness_range, "hardware_obs": hardware_obs,
+        "height_sensor": height_sensor,
         "noise_scale": noise_scale, "torque_range": torque_range,
         "jitter_scale": jitter_scale,
     })
@@ -213,6 +240,10 @@ def main():
                     default=None,
                     help="override stored hardware observation masking; "
                          "--hardware-obs checks the sim-to-real zeroed-channel gap")
+    ap.add_argument("--height-sensor", action=argparse.BooleanOptionalAction,
+                    default=None,
+                    help="override stored downward height sensor (needed by "
+                         "getup policies); --no-height-sensor audits the gap")
     ap.add_argument("--noise-scale", type=float, default=None)
     ap.add_argument("--torque-range", type=float, nargs=2, default=None,
                     metavar=("MIN", "MAX"))
@@ -236,6 +267,7 @@ def main():
                         friction_range=tuple(args.friction_range) if args.friction_range else None,
                         softness_range=tuple(args.softness_range) if args.softness_range else None,
                         hardware_obs=args.hardware_obs,
+                        height_sensor=args.height_sensor,
                         noise_scale=args.noise_scale,
                         torque_range=tuple(args.torque_range) if args.torque_range else None,
                         jitter_scale=args.jitter_scale)

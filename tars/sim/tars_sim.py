@@ -44,8 +44,8 @@ ENV_OPTION_KEYS = (
     "speed_torque", "deadband_deg", "backlash_deg", "armature",
     "latency_range", "noise_scale", "torque_range", "friction_range",
     "softness_range", "jitter_scale", "reward_preset", "straight_weight",
-    "obs_features", "obs_feedback", "hardware_obs", "heading_obs",
-    "sensor_noise",
+    "obs_features", "obs_feedback", "hardware_obs", "height_sensor",
+    "heading_obs", "sensor_noise",
 )
 _TUPLE_OPTIONS = ("latency_range", "torque_range", "friction_range",
                   "softness_range")
@@ -963,6 +963,7 @@ class TarsEnv:
                  turn_tol_deg: float = 15.0, wide: bool | None = None,
                  straight_weight: float = 0.0,
                  hardware_obs: bool = False,
+                 height_sensor: bool = False,
                  heading_obs: bool = False):
         # wide=None keeps every existing task on the stock joint; getup opts
         # into the +/-166 deg v2 joint so a foot can reach the floor from an
@@ -1029,6 +1030,10 @@ class TarsEnv:
         # removes the privileged-state gap instead of discovering it on the
         # real robot.
         self.hardware_obs = bool(hardware_obs)
+        # With a downward height sensor fitted, the height-error channel stays
+        # real under hardware_obs (e.g. getup policy); without it firmware
+        # zeros that channel.
+        self.height_sensor = bool(height_sensor)
         # Optional heading channels (relative yaw since reset + yaw rate) for
         # straight-line walking.  These are measurable on hardware by
         # integrating the IMU yaw gyro, so hardware_obs does NOT zero them.
@@ -1230,6 +1235,8 @@ class TarsEnv:
             base[2] += r.normal(0, 0.05 * s)                   # pitch rate
             base[3] += r.normal(0, 0.01 * s)                   # roll
             base[4] += r.normal(0, 0.05 * s)                   # roll rate
+            if self.height_sensor:
+                base[0] += r.normal(0, 0.002 * s)               # ToF height noise
             base[5:11] += r.normal(0, 0.005 * s, 6)            # joint positions
             base[11:17] += r.normal(0, 0.02 * s, 6)            # joint velocities
             base[17:20] += r.normal(0, 0.02 * s, 3)            # root velocity
@@ -1239,10 +1246,12 @@ class TarsEnv:
             base[11:20] = 0.0
         if self.hardware_obs:
             # Channels the current robot cannot measure (firmware zeros these
-            # exact slots): torso height error, root linear velocity and foot
-            # switches below. Joint velocities stay real: the AS5600 encoders
-            # measure joint angles at 50 Hz and firmware differentiates them.
-            base[0] = 0.0
+            # exact slots): torso height error unless a height sensor is
+            # fitted, root linear velocity and foot switches below. Joint
+            # velocities stay real: the AS5600 encoders measure joint angles at
+            # 50 Hz and firmware differentiates them.
+            if not self.height_sensor:
+                base[0] = 0.0
             base[17:20] = 0.0
         if self.task == "getup":
             # no root linear-velocity sensor on the real robot

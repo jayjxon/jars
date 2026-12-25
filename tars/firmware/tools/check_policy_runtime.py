@@ -39,11 +39,12 @@ HARNESS = r'''
 int main(int argc, char **argv) {
   bool layout = argc > 1 && std::strcmp(argv[1], "layout") == 0;
   if (layout) {
-    float v[19];
-    for (int j = 0; j < 19; j++) {
+    float v[20];
+    for (int j = 0; j < 20; j++) {
       if (std::scanf("%f", &v[j]) != 1) return 2;
     }
     PolicyInputs in;
+    in.heightError = v[19];
     in.pitchRad = v[0];
     in.pitchRateRad = v[1];
     in.rollRad = v[2];
@@ -154,10 +155,11 @@ def expected_layout(task: str, obs_features: str, vals: list[float],
     phase = vals[10]
     yaw, yaw_rate = vals[11], vals[12]
     joint_vels = vals[13:19] if len(vals) >= 19 else [0.0] * 6
+    height = vals[19] if len(vals) >= 20 else 0.0
     has_roll = obs_features in ("roll", "full")
     has_contact = obs_features == "full" and task != "getup"
     has_root_vel = task != "getup"
-    obs = [0.0, pitch, pitch_rate]
+    obs = [height, pitch, pitch_rate]
     if has_roll:
         obs += [roll, roll_rate]
     obs += joints
@@ -227,6 +229,7 @@ def check_policy_case(tmp: Path, task: str, obs_features: str, kind: str,
             vals += [rng.uniform(-math.pi, math.pi),
                      rng.uniform(-2.0, 2.0)]
             vals += [rng.uniform(-2.0, 2.0) for _ in range(6)]
+            vals.append(rng.uniform(-0.2, 0.2))
             stdin = " ".join(f"{v:.9g}" for v in vals) + "\n"
             out = run([str(exe), "layout"], input=stdin,
                       capture_output=True).stdout.strip()
@@ -250,17 +253,20 @@ def check_sim_hardware_obs(exes: dict, tmp: Path) -> None:
     from tars_sim import TarsEnv
 
     action = [0.4, -0.3, 0.2, -0.2, 0.1, -0.1]
-    for task, obs_features, heading_obs in (
-            ("walk", "full", False), ("walk", "roll", False),
-            ("walk", "basic", False), ("getup", "roll", False),
-            ("getup", "basic", False), ("walk", "full", True),
-            ("walk", "roll", True), ("getup", "roll", True)):
+    for task, obs_features, heading_obs, height_sensor in (
+            ("walk", "full", False, False), ("walk", "roll", False, False),
+            ("walk", "basic", False, False), ("getup", "roll", False, False),
+            ("getup", "basic", False, False), ("walk", "full", True, False),
+            ("walk", "roll", True, False), ("getup", "roll", True, False),
+            ("getup", "roll", False, True), ("walk", "full", True, True)):
         env = TarsEnv(max_steps=100, task=task, hardware_obs=True,
                       sensor_noise=False, obs_features=obs_features,
-                      heading_obs=heading_obs, randomize=False)
+                      heading_obs=heading_obs, height_sensor=height_sensor,
+                      randomize=False)
         ref = TarsEnv(max_steps=100, task=task, hardware_obs=False,
                       sensor_noise=False, obs_features=obs_features,
-                      heading_obs=heading_obs, randomize=False)
+                      heading_obs=heading_obs, height_sensor=height_sensor,
+                      randomize=False)
         env.rng = np.random.default_rng(7)
         ref.rng = np.random.default_rng(7)
         obs = env.reset(randomize=False)
@@ -270,7 +276,8 @@ def check_sim_hardware_obs(exes: dict, tmp: Path) -> None:
             ref_obs, _, _, _ = ref.step(action)
         key = (task, obs_features, heading_obs)
         exe, data, dim = exes[key]
-        tag = f"{task}/{obs_features}/heading={int(heading_obs)}"
+        tag = (f"{task}/{obs_features}/heading={int(heading_obs)}/"
+               f"height_sensor={int(height_sensor)}")
         if env.obs_dim != dim:
             raise AssertionError(f"{tag}: env obs_dim "
                                  f"{env.obs_dim} != generated {dim}")
@@ -281,7 +288,7 @@ def check_sim_hardware_obs(exes: dict, tmp: Path) -> None:
         has_roll = obs_features in ("roll", "full")
         jpos = 5 if has_roll else 3
         jvel = jpos + 6
-        masked = {0}
+        masked = set() if height_sensor else {0}
         root_end = jvel + 6
         if task != "getup":
             masked |= set(range(root_end, root_end + 3))
@@ -311,7 +318,7 @@ def check_sim_hardware_obs(exes: dict, tmp: Path) -> None:
         else:
             yaw, yaw_rate = 0.0, 0.0
         vals = [float(obs[1]), float(obs[2]), 0.0, 0.0,
-                *joints, phase, yaw, yaw_rate, *joint_vels]
+                *joints, phase, yaw, yaw_rate, *joint_vels, float(obs[0])]
         if has_roll:
             vals[2], vals[3] = float(obs[3]), float(obs[4])
         stdin = " ".join(f"{v:.9g}" for v in vals) + "\n"

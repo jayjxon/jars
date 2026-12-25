@@ -39,14 +39,26 @@ Then flash and use the serial commands:
   `basic` 20); getup omits root linear velocity and foot contacts (`roll`/
   `full` = 19, `basic` = 17). `gen_policy_header.py` derives this from the JSON
   (`--obs` overrides) and warns if `hardware_obs` is not recorded true.
-- Train deployment policies with `--hardware-obs`: the firmware zeros height
-  error, root linear velocity and foot contacts. Joint velocities are kept and
-  measured by differentiating AS5600 encoder angles per 20 ms tick (zero if
-  no encoder is valid), and heading channels are measured by integrating the
-  IMU yaw gyro; add `--heading-obs` for straight-line policies
-  (`POLICY_HAS_HEADING`). Host parity (Python vs C++ MLP/linear forward +
-  simulator `hardware_obs` layout with/without heading) is checked by
+- Train deployment policies with `--hardware-obs`: the firmware zeros root
+  linear velocity and foot contacts (and height error unless a height sensor
+  is fitted). Joint velocities are kept and measured by differentiating AS5600
+  encoder angles per 20 ms tick (zero if no encoder is valid); heading channels
+  are measured by integrating the IMU yaw gyro (`--heading-obs`). Add
+  `--height-sensor` (JSON `height_sensor`) for the getup policy; with
+  `TARS_HEIGHT_SENSOR=1` the sketch reads the calibrated downward rangefinder
+  in `heightSensorTick()` (pin 4 default, calibrate `HEIGHT_SENSOR_SLOPE` /
+  `HEIGHT_SENSOR_OFFSET` against `HEIGHT_STANDING_M`). Host parity (Python vs
+  C++ MLP/linear forward + simulator `hardware_obs` layout with/without heading
+  and height sensor) is checked by
   `python tars/firmware/tools/check_policy_runtime.py`.
+- Getup policies carry optional JSON `settle_rule` (`up_threshold`,
+  `hold_steps`): `gen_policy_header.py` emits `POLICY_HAS_SETTLE_RULE`,
+  `POLICY_SETTLE_UP`, `POLICY_SETTLE_HOLD`; `policyTick()` then forces neutral
+  actions for the hold window whenever IMU-derived up-axis exceeds the
+  threshold, letting loaded splayed legs pull the torso into true standing.
+  This is a hybrid controller (PPO reorientation + deterministic settle/retry),
+  not a pure network; it is applied by `benchmark_policy.make_act_fn` so
+  benchmarks and firmware match.
 - `FALL STOP` still applies while a policy runs: tilt over 30° stops the
   policy and the gait.
 - A policy trained with commanded feedback (`--obs-feedback commanded` in
@@ -108,7 +120,7 @@ from the tick counter).
 | pitch, pitch rate, roll, roll rate | measured: MPU6050 + complementary filter (converted to rad, rad/s) |
 | yaw error, yaw rate (heading-obs policies) | yaw rate from MPU6050 gyro Z, yaw error integrated since `POLICY` start (reset per policy run; check `GYRO_YAW_SIGN`) |
 | 6 joint positions | measured with AS5600 encoders, otherwise the commanded angles (lift m, swing/roll rad) |
-| torso height error | not measured: 0 |
+| torso height error | downward height sensor when fitted (`TARS_HEIGHT_SENSOR=1`, `POLICY_HAS_HEIGHT_SENSOR`); otherwise 0. Getup uses this channel |
 | 6 joint velocities | encoder finite difference per tick when encoders are valid; 0 otherwise |
 | 3 root linear velocities | not measured: 0 |
 | foot contacts | not measured (no switches fitted): 0 |

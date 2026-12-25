@@ -67,7 +67,8 @@ def benchmark(path: Path, episodes: int, duration: float | None, seed0: int,
               noise=None, speed_torque=None, deadband_deg=None,
               backlash_deg=None, armature=None, latency_range=None,
               friction_range=None, softness_range=None, hardware_obs=None,
-              noise_scale=None, torque_range=None, jitter_scale=None) -> dict:
+              height_sensor=None, noise_scale=None, torque_range=None,
+              jitter_scale=None) -> dict:
     data = json.loads(Path(path).read_text())
     if duration is None:
         duration = float(data.get("seconds", 8.0))
@@ -77,7 +78,8 @@ def benchmark(path: Path, episodes: int, duration: float | None, seed0: int,
         "deadband_deg": deadband_deg, "backlash_deg": backlash_deg,
         "armature": armature, "latency_range": latency_range,
         "friction_range": friction_range, "softness_range": softness_range,
-        "hardware_obs": hardware_obs, "noise_scale": noise_scale,
+        "hardware_obs": hardware_obs, "height_sensor": height_sensor,
+        "noise_scale": noise_scale,
         "torque_range": torque_range, "jitter_scale": jitter_scale,
     })
     if noise is not None:
@@ -194,6 +196,9 @@ def main():
     ap.add_argument("--hardware-obs", action=argparse.BooleanOptionalAction,
                     default=None,
                     help="override stored hardware observation masking")
+    ap.add_argument("--height-sensor", action=argparse.BooleanOptionalAction,
+                    default=None,
+                    help="override stored downward height sensor")
     ap.add_argument("--noise-scale", type=float, default=None)
     ap.add_argument("--torque-range", type=float, nargs=2, default=None)
     ap.add_argument("--jitter-scale", type=float, default=None)
@@ -215,6 +220,7 @@ def main():
                         friction_range=tuple(args.friction_range) if args.friction_range else None,
                         softness_range=tuple(args.softness_range) if args.softness_range else None,
                         hardware_obs=args.hardware_obs,
+                        height_sensor=args.height_sensor,
                         noise_scale=args.noise_scale,
                         torque_range=tuple(args.torque_range) if args.torque_range else None,
                         jitter_scale=args.jitter_scale)

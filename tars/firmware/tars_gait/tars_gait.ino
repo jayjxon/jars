@@ -51,6 +51,33 @@
 #define TARS_ENCODERS 0
 #endif
 
+// Optional downward torso-height sensor (analog Sharp GP2Y0A41SK0F class or
+// equivalent calibrated rangefinder) for getup policies: 1 when fitted.
+// Height error = measured torso height - HEIGHT_STANDING_M (in metres).
+#ifndef TARS_HEIGHT_SENSOR
+#define TARS_HEIGHT_SENSOR 0
+#endif
+#ifndef TARS_HEIGHT_PIN
+#define TARS_HEIGHT_PIN 4
+#endif
+constexpr float HEIGHT_ADC_FULL_V = 3.3f;
+constexpr float HEIGHT_STANDING_M = 0.212f;
+constexpr float HEIGHT_SENSOR_SLOPE = 0.0f;   // m/V from calibration (set)
+constexpr float HEIGHT_SENSOR_OFFSET = 0.0f;  // m at 0 V (set)
+
+float heightErrorM = 0.0f;
+int policySettleLeft = 0;
+
+void heightSensorTick() {
+#if TARS_HEIGHT_SENSOR
+  float volts = analogRead(TARS_HEIGHT_PIN) * HEIGHT_ADC_FULL_V / 4095.0f;
+  float metres = HEIGHT_SENSOR_OFFSET + HEIGHT_SENSOR_SLOPE * volts;
+  heightErrorM = metres - HEIGHT_STANDING_M;
+#else
+  heightErrorM = 0.0f;
+#endif
+}
+
 Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver(0x40);
 
 // PCA9685 channels
@@ -535,11 +562,13 @@ bool policyVelHave = false;
 //                                          otherwise the commanded angles
 //   six joint velocities                 - encoder finite difference per tick
 //                                          (zero without encoders/fitted sensor)
+//   torso height error                   - analog height sensor when fitted
+//                                          (TARS_HEIGHT_SENSOR=1), else 0
 //   yaw error / yaw rate (heading-obs)   - MPU6050 gyro Z integrated since start
 //   gait clock (sin, cos)                - tick counter, 1 Hz like the sim
 //
 // Zero-filled because nothing on the robot measures them:
-//   torso height error, root linear velocity, foot contacts (no switches).
+//   root linear velocity, foot contacts (no switches).
 void build_observation(float *obs) {
   PolicyInputs in;
   in.pitchRad = tiltPitch * DEG_TO_RAD;
@@ -553,6 +582,7 @@ void build_observation(float *obs) {
     in.joint[i] = (i < 2) ? meas[i] * 0.001f : meas[i] * DEG_TO_RAD;
   }
   for (int i = 0; i < 6; i++) in.jointVel[i] = policyJointVel[i];
+  in.heightError = heightErrorM;
   in.yawRad = policyYawRad;
   in.yawRateRad = gyroYawDps * DEG_TO_RAD;
   in.clockPhase = policyClock;
@@ -587,8 +617,22 @@ void updatePolicyJointVel() {
 
 void policyTick() {
   updatePolicyJointVel();
+  heightSensorTick();
   build_observation(policyObs);
   policy_forward(policyObs, policyAction);
+#if defined(POLICY_HAS_SETTLE_RULE) && POLICY_HAS_SETTLE_RULE
+  // Upright settle/retry gate: once the torso is nearly vertical, command
+  // neutral targets for POLICY_SETTLE_HOLD ticks so legs splayed under the
+  // COM pull the torso up to standing. Repeated every upright crossing.
+  float upEst = cosf(tiltPitch * DEG_TO_RAD) * cosf(tiltRoll * DEG_TO_RAD);
+  if (policySettleLeft > 0) {
+    policySettleLeft--;
+    for (int k = 0; k < POLICY_ACT; k++) policyAction[k] = 0.0f;
+  } else if (upEst > POLICY_SETTLE_UP) {
+    policySettleLeft = POLICY_SETTLE_HOLD - 1;
+    for (int k = 0; k < POLICY_ACT; k++) policyAction[k] = 0.0f;
+  }
+#endif
 
   // Same action -> joint mapping as TarsEnv.step(): lift +/-20 mm, swing
   // +/-0.6 rad, hip roll asymmetric (inward 0.14 rad, outward 0.5 rad).
@@ -727,6 +771,8 @@ void handleLine(String line) {
     gesture = -1;
     policyClock = 0;
     policyYawRad = 0;
+    policySettleLeft = 0;
+    heightSensorTick();
     policyVelHave = false;
     for (int i = 0; i < 6; i++) policyJointVel[i] = 0.0f;
 #else

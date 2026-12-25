@@ -33,7 +33,7 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
              mass_kg=None, battery_kg=None, fallen_max_up=0.3,
              reward_preset="v1", straight_weight=0.0,
              obs_features="full", obs_feedback="measured",
-             hardware_obs=False, heading_obs=False):
+             hardware_obs=False, height_sensor=False, heading_obs=False):
     import gymnasium as gym
     from gymnasium import spaces
 
@@ -60,6 +60,7 @@ def make_gym(torque_nm=None, task="walk", sensor_noise=False, seconds=8.0,
                                obs_features=obs_features,
                                obs_feedback=obs_feedback,
                                hardware_obs=hardware_obs,
+                               height_sensor=height_sensor,
                                heading_obs=heading_obs)
             self.observation_space = spaces.Box(
                 -np.inf, np.inf, (self.env.obs_dim,), np.float32)
@@ -419,6 +420,10 @@ def main():
                     help="zero channels absent on the real robot exactly as "
                          "firmware does (height error, joint/root velocities, "
                          "foot contacts); train/eval with this for deployment")
+    ap.add_argument("--height-sensor", action="store_true",
+                    help="with --hardware-obs keep the torso height-error "
+                         "channel from a fitted downward height sensor (needed "
+                         "for the getup policy); sim adds 2 mm sensor noise")
     ap.add_argument("--heading-obs", action="store_true",
                     help="append (yaw error since reset, yaw rate) channels; "
                          "measurable on hardware via IMU yaw gyro integration "
@@ -576,6 +581,7 @@ def main():
                     obs_features=args.obs_features,
                     obs_feedback=args.obs_feedback,
                     hardware_obs=args.hardware_obs,
+                    height_sensor=args.height_sensor,
                     heading_obs=args.heading_obs,
                     latency_range=args.latency_range,
                     noise_scale=args.noise_scale,
@@ -717,6 +723,7 @@ def main():
                      "obs_features": args.obs_features,
                      "obs_feedback": args.obs_feedback,
                      "hardware_obs": args.hardware_obs,
+                     "height_sensor": args.height_sensor,
                      "heading_obs": args.heading_obs,
                      "getup_curriculum": curriculum,
                      # Record the full env so a later replay/benchmark can

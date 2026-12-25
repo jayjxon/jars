@@ -60,6 +60,7 @@ Print: [Delphant print-in-place TARS](https://www.printables.com/model/225002-ta
 | AS5600 magnetic encoder | 6 | $9.99/5-pack | [search](https://www.amazon.com/s?k=as5600+magnetic+encoder) | 12-bit absolute joint feedback - the cheap encoder option |
 | TCA9548A I2C mux | 1 | $5.99/2 | [search](https://www.amazon.com/s?k=tca9548a+i2c+multiplexer) | All AS5600s share address 0x36 |
 | INA226 current sensor | 1 | $9.88/2 | [search](https://www.amazon.com/s?k=ina226+current+sensor) | Servo-rail load / stall detection |
+| Downward height rangefinder (VL53L0X or analog Sharp class) | 1 | ~$4 | [search](https://www.amazon.com/s?k=vl53l0x+distance+sensor) | **Required for getup policy** (`--height-sensor` / `TARS_HEIGHT_SENSOR=1`); measures torso height error (sim models 2 mm noise). Calibrate slope/offset in firmware |
 | FSR foot switch | 2 | $6.99 | [search](https://www.amazon.com/s?k=fsr+402+force+sensor) | Contact feedback for the gait |
 | 0.96" OLED SSD1306 | 3 | $9.99 | [B0D2RMQQHR](https://www.amazon.com/dp/B0D2RMQQHR) | 0x3C or 0x3D, 128x64 or 128x32 - check before printing the mount |
 

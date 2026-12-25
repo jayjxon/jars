@@ -26,6 +26,8 @@
 #include "policy.h"
 
 struct PolicyInputs {
+  float heightError;  // torso height above ground minus standing height (m);
+                      // from fitted height sensor, 0 when unavailable
   float pitchRad;
   float pitchRateRad;
   float rollRad;
@@ -45,7 +47,7 @@ inline void layout_observation(const PolicyInputs &in, float *obs) {
                               + 2 * (POLICY_HAS_HEADING ? 1 : 0),
                 "policy.h observation size does not match its feature flags");
   int i = 0;
-  obs[i++] = 0.0f;  // torso height error: no height sensor
+  obs[i++] = in.heightError;  // from height sensor, else 0
   obs[i++] = in.pitchRad;
   obs[i++] = in.pitchRateRad;
   if (POLICY_HAS_ROLL) {

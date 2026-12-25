@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from benchmark_policy import benchmark  # noqa: E402
+from benchmark_policy import benchmark, make_act_fn  # noqa: E402
 from eval_report import run_policy as eval_run  # noqa: E402
 from tars_sim import (CTRL_HZ, GETUP, TarsEnv, TarsSim,  # noqa: E402
                       full_realism_gaps, has_surface_dr,
@@ -167,6 +167,34 @@ obs6, r6, d6, _ = head_env.step(np.zeros(head_env.act_dim))
 check("v6 reward is finite on a masked-heading env",
       np.isfinite(r6) and obs6.shape == (head_env.obs_dim,),
       f"r={r6:.3f} dim={len(obs6)}")
+
+# 5. height sensor + hybrid settle rule -------------------------------------
+check("height_sensor metadata round-trips",
+      policy_env_options({"task": "getup", "height_sensor": True})
+      .get("height_sensor") is True)
+hs_env = TarsEnv(max_steps=20, task="getup", sensor_noise=False,
+                 randomize=False, hardware_obs=True, height_sensor=True)
+hs_env.reset()
+hs_obs = hs_env.obs()
+true_h = float(hs_env.sim.pose()[0][2] - hs_env.sim.standing_h)     if hasattr(hs_env.sim, "standing_h") else None
+true_height_err = float(hs_env.sim.pose()[0][2] - hs_env.sim.standing_z)
+check("height_sensor keeps measured height under hardware_obs",
+      abs(float(hs_obs[0]) - true_height_err) < 1e-6,
+      f"{hs_obs[0]} vs {true_height_err}")
+
+getup_path = POLICIES / "ppo_getup_fix24_t20.mlp.json"
+getup_data = json.loads(getup_path.read_text())
+gopts = policy_env_options(getup_data)
+genv = TarsEnv(max_steps=20, task="getup", **gopts)
+gact = make_act_fn(getup_data, genv)
+zero_obs = np.zeros(genv.obs_dim, dtype=np.float32)
+g_action = gact(zero_obs)
+check("hybrid settle rule outputs neutral actions when upright",
+      bool(getup_data.get("settle_rule")) and np.allclose(g_action, 0.0),
+      f"action={np.round(g_action, 3).tolist()}")
+check("getup hybrid policy has no realism gaps",
+      not full_realism_gaps(gopts),
+      f"gaps={full_realism_gaps(gopts)}")
 
 n = len(results)
 print(f"\n{sum(results)}/{n} checks passed")
