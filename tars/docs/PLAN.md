@@ -614,3 +614,15 @@ randomized like training.
   (final 89%, mean time 9.90 s, final z 0.201, over-feet 100%). Strict 8 s
   >85% target is not met; real-life consistent recovery requires ~10 s mean /
   up to 24 s retry window plus height sensor. Documented limitation honestly.
+
+
+## 2026-12-24 — no-height-sensor 60 s check
+
+- Without a height sensor the getup cannot be made reliable by simply allowing
+  unlimited retries: selected `ppo_getup_fix24_t20` with `--no-height-sensor`
+  (20 ep, 60 s, full realism + noise): **0% true standing**, 20% reoriented,
+  0% over-feet, max up 0.46 — the policy is out of distribution with height
+  channel zeroed. The alternative hardware-obs-trained `ppo_getup_wide_t20`
+  policy (with settle rule): **15% true standing**, 40% over-feet, 100%
+  reoriented, max up 0.78 after 60 s. So a height source (downward rangefinder
+  or validated estimator) is required; time alone does not fix it.
